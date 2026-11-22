@@ -47,13 +47,8 @@ public class DocumentIrMarkdownWriter {
     /** 선언되지 않은 자산을 가리키는 이미지·첨부. 파일 이름조차 알 수 없다. */
     public static final String MEDIA_UNRESOLVED = "MEDIA_UNRESOLVED";
 
-    /** 표 셀 안의 `|`를 전각 막대(U+FF5C)로 바꿨다 — 편집기가 `\|`를 지키지 못한다. */
-    public static final String TABLE_PIPE_REPLACED = "TABLE_PIPE_REPLACED";
-
     /** 편집기 왕복에서 깨지는 인라인 수식을 인라인 코드로 남겼다. */
     public static final String MATH_INLINE_AS_CODE = "MATH_INLINE_AS_CODE";
-
-    static final char FULLWIDTH_PIPE = '｜';
 
     /** wiki-front `editor/extensions/textColors.ts`의 TEXT_COLORS와 같은 목록이어야 한다. */
     private static final Set<String> TEXT_COLORS = Set.of(
@@ -538,14 +533,9 @@ public class DocumentIrMarkdownWriter {
                     .replace("\n", " ")
                     .replaceAll(" {2,}", " ")
                     .trim();
-            if (flattened.indexOf('|') < 0) {
-                return flattened;
-            }
-            // GFM 이스케이프 `\|`는 쓰지 않는다 — wiki-front 편집기(tiptap-markdown 표 직렬화)가 셀 안
-            // `\|`를 맨 `|`로 되써서, 이관 문서를 한 번 열어 저장하면 셀이 쪼개지고 두 번째 저장에서
-            // 열이 통째로 사라진다(markdown.migrationGolden.test.ts 실측). 전각 막대로 바꾸고 보고한다.
-            issue(TABLE_PIPE_REPLACED, "table:cell");
-            return flattened.replace('|', FULLWIDTH_PIPE);
+            // GFM 셀 이스케이프 `\|` — 인라인 코드·링크 안의 파이프도 같다. wiki-front 편집기 표 직렬화
+            // (editor/extensions/tableMarkdown.ts)가 같은 형태로 되쓰므로 왕복 고정점이다.
+            return flattened.replace("|", "\\|");
         }
 
         /* ── 인라인 ─────────────────────────────────────────────── */

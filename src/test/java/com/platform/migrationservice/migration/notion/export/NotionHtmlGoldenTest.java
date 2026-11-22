@@ -99,9 +99,8 @@ class NotionHtmlGoldenTest {
         assertThat(md).contains("| 이름 | 상태 | 태그 | 마감 |");
         assertThat(md).contains("| [로그인 개선](notion-page:44444444-0000-4000-8000-000000000001) | :status[완료]{.success} | "
                 + ":status[백엔드]{.info} :status[긴급]{.danger} | @2026년 11월 30일 |");
-        // 셀 안의 파이프는 편집기가 `\|`를 지키지 못해 전각 막대로 바뀐다(TABLE_PIPE_REPLACED)
-        assertThat(md).contains("검색 ｜ 속도");
-        assertThat(rendered.markdownIssues()).contains(DocumentIrMarkdownWriter.TABLE_PIPE_REPLACED);
+        // 셀 안의 파이프는 GFM 이스케이프 — 위키 편집기 표 직렬화(tableMarkdown.ts)와 같은 고정점
+        assertThat(md).contains("검색 \\| 속도");
         assertThat(codes(rendered.issues())).contains("NOTION_DATABASE_VIEW_FLATTENED");
         golden("database", md);
     }

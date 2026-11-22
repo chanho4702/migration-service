@@ -85,9 +85,12 @@ class DocumentIrMarkdownWriterDirectiveTest {
         assertThat(md).contains("상태 :status[완료]{.success} 모름 식 $$ x^2 $$");
     }
 
-    /** wiki-front 편집기 왕복에서 깨지는 두 형태를 피한다(markdown.migrationGolden.test.ts 실측). */
+    /**
+     * 셀 파이프는 GFM `\|`(편집기 tableMarkdown.ts와 같은 고정점), 백슬래시 든 인라인 수식은 편집기가
+     * 이스케이프해 깨뜨리므로 인라인 코드로(markdown.migrationGolden.test.ts 실측).
+     */
     @Test
-    void 편집기가_못_지키는_셀_파이프와_백슬래시_인라인_수식은_안전한_꼴로_바꾸고_보고한다() throws Exception {
+    void 셀_파이프는_GFM_이스케이프_백슬래시_인라인_수식은_인라인_코드로_쓴다() throws Exception {
         String md = render("""
                 [{"id":"t","type":"table","content":[
                   {"id":"r","type":"tableRow","content":[
@@ -96,7 +99,7 @@ class DocumentIrMarkdownWriterDirectiveTest {
                    {"id":"m","type":"text","text":"n \\\\log n","attrs":{"display":"math"}}]}]
                 """);
 
-        assertThat(md).contains("| a ｜ b |").doesNotContain("\\|");
+        assertThat(md).contains("| a \\| b |");
         assertThat(md).contains("`n \\log n`");
     }
 
