@@ -109,12 +109,8 @@ public class MigrationAttachmentImporter {
      * 첨부 멱등 키(E-2.12-7) — 공급자·원본 인스턴스·blob 키. 위키 상한 200자를 넘으면 앞부분 + sha256으로 줄인다.
      */
     public static String importKey(MigrationStageWork work, MigrationMediaManifest.Entry entry) {
-        String raw = work.provider().name().toLowerCase(java.util.Locale.ROOT) + ":" + work.sourceInstanceId()
-                + ":att:" + work.externalObjectId() + ":" + entry.filename() + "@" + entry.sourceVersion();
-        if (raw.length() <= 200) {
-            return raw;
-        }
-        return raw.substring(0, 120) + "~" + com.platform.migrationservice.migration.model.MigrationPayload.sha256(raw);
+        return com.platform.migrationservice.migration.ImportKeys.attachment(work.provider(), work.sourceInstanceId(),
+                work.externalObjectId() + ":" + entry.filename() + "@" + entry.sourceVersion());
     }
 
     /** W2 이전 MEDIA_MANIFEST(sha 이름 스테이징 파일) — multipart 경로로 올린다. */

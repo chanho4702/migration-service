@@ -111,12 +111,23 @@ public interface WikiImportApi {
      */
     record NewPage(long spaceId, Long parentId, ImportedPageType type, String title, String content,
                    Instant createdAt, Instant updatedAt, Long authorId, String importedAuthorName,
-                   String sourceUrl, Long sortOrder, List<String> labels, List<NewRevision> revisions) {
+                   String sourceUrl, Long sortOrder, List<String> labels, List<NewRevision> revisions,
+                   /** 문서 멱등 키(E-2.0, page.import_key). 같은 키 재요청은 기존 문서(EXISTING)가 온다. */
+                   String importKey,
+                   /** 지난 버전 자리 수 k(E-2.5) — 문서는 k+1판으로 태어나고 이력은 revisions:batch로 채운다. */
+                   Integer historySlots) {
 
         public NewPage {
             labels = labels == null ? List.of() : List.copyOf(labels);
             revisions = revisions == null ? List.of() : List.copyOf(revisions);
             type = type == null ? ImportedPageType.PAGE : type;
+        }
+
+        public NewPage(long spaceId, Long parentId, ImportedPageType type, String title, String content,
+                       Instant createdAt, Instant updatedAt, Long authorId, String importedAuthorName,
+                       String sourceUrl, Long sortOrder, List<String> labels, List<NewRevision> revisions) {
+            this(spaceId, parentId, type, title, content, createdAt, updatedAt, authorId, importedAuthorName,
+                    sourceUrl, sortOrder, labels, revisions, null, null);
         }
     }
 
@@ -129,10 +140,14 @@ public interface WikiImportApi {
      * 쓰기 결과. issues는 **위키 쪽에서 난 손실**이다(제목 잘림 등) — 엔진이 자기 보고서로
      * 옮겨 적는다. 여기서 버리면 "옮겼는데 제목이 잘렸다"를 아무도 모른다.
      */
-    record PageWritten(long pageId, int version, List<WriteIssue> issues) {
+    record PageWritten(long pageId, int version, List<WriteIssue> issues, String outcome) {
 
         public PageWritten {
             issues = issues == null ? List.of() : List.copyOf(issues);
+        }
+
+        public PageWritten(long pageId, int version, List<WriteIssue> issues) {
+            this(pageId, version, issues, null);
         }
     }
 
@@ -170,15 +185,115 @@ public interface WikiImportApi {
     /** 대조용 응답 — 본문 전체가 아니라 길이만 온다(옮긴 것이 통째로 날아갔는지만 본다). */
     record ImportedPageView(long pageId, long spaceId, Long parentId, String title,
                             ImportedPageType type, int contentLength, int version, long sortOrder,
-                            List<String> labels, List<AttachmentView> attachments, long commentCount) {
+                            List<String> labels, List<AttachmentView> attachments, long commentCount,
+                            /** 첨부 수(E-2.7). 옛 위키가 안 주면 attachments 길이. */
+                            long attachmentCount, String importKey) {
 
         public ImportedPageView {
             labels = labels == null ? List.of() : List.copyOf(labels);
             attachments = attachments == null ? List.of() : List.copyOf(attachments);
         }
+
+        public ImportedPageView(long pageId, long spaceId, Long parentId, String title, ImportedPageType type,
+                                int contentLength, int version, long sortOrder, List<String> labels,
+                                List<AttachmentView> attachments, long commentCount) {
+            this(pageId, spaceId, parentId, title, type, contentLength, version, sortOrder, labels, attachments,
+                    commentCount, attachments == null ? 0 : attachments.size(), null);
+        }
     }
 
-    record AttachmentView(long id, String filename, String checksum) {
+    record AttachmentView(long id, String filename, String checksum, Long sizeBytes) {
+        public AttachmentView(long id, String filename, String checksum) {
+            this(id, filename, checksum, null);
+        }
+    }
+
+    // -- W3 확장(E-2.5~E-2.8, E-2.13, E-2.14) --------------------------------------
+
+    /** 이력 한 판(E-2.5). position 1이 가장 오래된 판. */
+    record RevisionChunkEntry(int position, String title, String content, Long editorId, String editorName,
+                              Instant savedAt, String changeNote) {
+    }
+
+    /** 배치 댓글 한 건(E-2.6). importKey 필수. */
+    record BatchComment(String importKey, Long parentCommentId, String parentImportKey, Long authorId,
+                        String authorName, String body, Instant createdAt) {
+    }
+
+    /** outcome: CREATED · EXISTING · DELETED(사람이 지움 — 되살리지 않는다) · PARENT_NOT_FOUND(commentId null). */
+    record BatchCommentResult(String importKey, Long commentId, String outcome) {
+    }
+
+    record PagesExist(java.util.Set<Long> existing, java.util.Map<String, Long> byImportKey) {
+    }
+
+    record AttachmentPage(List<AttachmentView> attachments, Long nextAfter) {
+    }
+
+    record SpaceCreated(long spaceId, String key, String name, String outcome, boolean adminGranted) {
+    }
+
+    record SpaceStats(long spaceId, long pageCount, long importedPageCount, long attachmentCount,
+                      long attachmentBytes, long commentCount, long revisionCount, long openUploadSessions) {
+    }
+
+    record ImportedPageRow(long pageId, String importKey, Long parentId, String title, String type, int version,
+                           Instant updatedAt) {
+    }
+
+    record ImportedAttachmentRow(long attachmentId, long pageId, String importKey, String filename, long sizeBytes,
+                                 String sha256) {
+    }
+
+    record KeysetPage<T>(List<T> rows, Long nextAfter) {
+    }
+
+    /** outcome: TRASHED · ALREADY_TRASHED · GONE(404 — 이미 없음). */
+    record Trashed(long pageId, String outcome, List<Long> trashedIds, List<Long> promotedIds) {
+    }
+
+    default List<String> appendRevisions(long actorId, long pageId, List<RevisionChunkEntry> revisions) {
+        throw new UnsupportedOperationException();
+    }
+
+    default List<BatchCommentResult> createComments(long actorId, long pageId, List<BatchComment> comments) {
+        throw new UnsupportedOperationException();
+    }
+
+    default PagesExist pagesExist(long actorId, java.util.Collection<Long> ids, java.util.Collection<String> importKeys) {
+        throw new UnsupportedOperationException();
+    }
+
+    default Optional<ImportedPageView> getPage(long actorId, long pageId, boolean includeAttachments) {
+        return getPage(actorId, pageId);
+    }
+
+    default AttachmentPage attachments(long actorId, long pageId, long after, int limit) {
+        throw new UnsupportedOperationException();
+    }
+
+    default SpaceCreated createSpace(long actorId, String key, String name) {
+        throw new UnsupportedOperationException();
+    }
+
+    default Optional<SpaceStats> spaceStats(long actorId, long spaceId) {
+        throw new UnsupportedOperationException();
+    }
+
+    default void reindexSpace(long actorId, long spaceId) {
+        throw new UnsupportedOperationException();
+    }
+
+    default KeysetPage<ImportedPageRow> importedPages(long actorId, long spaceId, long after, int limit) {
+        throw new UnsupportedOperationException();
+    }
+
+    default KeysetPage<ImportedAttachmentRow> importedAttachments(long actorId, long spaceId, long after, int limit) {
+        throw new UnsupportedOperationException();
+    }
+
+    default Trashed trashPage(long actorId, long pageId, String expectedImportKey, boolean cascade) {
+        throw new UnsupportedOperationException();
     }
 
     /** 제목으로 찾은 문서. 응답에 스페이스가 없어(질의한 스페이스 안에서만 찾는다) 그 값을 그대로 채운다. */

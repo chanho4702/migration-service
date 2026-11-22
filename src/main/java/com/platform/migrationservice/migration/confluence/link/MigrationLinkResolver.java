@@ -81,7 +81,7 @@ public class MigrationLinkResolver {
             return Optional.empty();
         }
         // 스페이스는 위키가 알려 준 값을 쓴다 — 지난 잡이 다른 스페이스로 옮긴 문서일 수 있다.
-        return wiki.getPage(context.actorId(), mapping.getTargetPageId())
+        return wiki.getPage(context.actorId(), mapping.getTargetPageId(), false)
                 .map(page -> new Target(page.pageId(), page.spaceId(),
                         markdowns.of(mapping).orElse("")));
     }

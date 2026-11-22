@@ -73,6 +73,7 @@ public class ConfluenceDcResolveHandler implements MigrationStageHandler {
     private final MigrationObjectMappingRepository mappings;
     private final MigrationSourceRepository sources;
     private final WikiImportApi wiki;
+    private final com.platform.migrationservice.wiki.WikiPageExistence existence;
     private final ObjectMapper objectMapper;
     private final com.platform.migrationservice.migration.worker.MigrationParentWait parentWait;
 
@@ -111,7 +112,7 @@ public class ConfluenceDcResolveHandler implements MigrationStageHandler {
                 MigrationObjectMapping.sourceKeyFor(work.provider(), work.sourceInstanceId(),
                         work.externalObjectId()));
         Long existingPageId = existing.map(MigrationObjectMapping::getTargetPageId)
-                .filter(pageId -> pageId != null && wiki.getPage(actorId, pageId).isPresent())
+                .filter(pageId -> pageId != null && existence.exists(actorId, pageId))
                 .orElse(null);
 
         if (existingPageId != null
@@ -228,7 +229,9 @@ public class ConfluenceDcResolveHandler implements MigrationStageHandler {
                 mappedAuthor.orElseGet(work::requestedBy), displayName, mappedAuthor.isPresent(),
                 sourceUrlOf(source, work),
                 createdAt, updatedAt, labels, work.siblingOrder(), type,
-                importedHistory(work));
+                importedHistory(work),
+                com.platform.migrationservice.migration.ImportKeys.page(work.provider(), work.sourceInstanceId(),
+                        work.externalObjectId()));
     }
 
     /** 원본이 블로그 글이면 BLOG. 그 밖은 전부 일반 문서다(폴더는 원본에 없다). */
@@ -286,7 +289,7 @@ public class ConfluenceDcResolveHandler implements MigrationStageHandler {
         Optional<Long> parentPageId = mappings.findBySourceKey(MigrationObjectMapping.sourceKeyFor(
                         work.provider(), work.sourceInstanceId(), parentExternalId))
                 .map(MigrationObjectMapping::getTargetPageId)
-                .filter(id -> id != null && wiki.getPage(work.requestedBy(), id).isPresent());
+                .filter(id -> id != null && existence.exists(work.requestedBy(), id));
         if (parentPageId.isEmpty()) {
             // 부모가 같은 잡에서 아직 처리 중이면 루트로 떨어뜨리지 않고 기다린다(S-29, 병렬 풀).
             parentWait.awaitParent(work, parentExternalId);

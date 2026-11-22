@@ -71,7 +71,7 @@ public class ConfluenceDcVerifyHandler implements MigrationStageHandler {
         Long pageId = work.targetPageId();
         Optional<WikiImportApi.ImportedPageView> page = pageId == null
                 ? Optional.empty()
-                : wiki.getPage(work.requestedBy(), pageId);
+                : wiki.getPage(work.requestedBy(), pageId, false);
         if (page.isEmpty()) {
             issues.add(MigrationStageIssue.error(ConfluenceDcIssues.VERIFY_PAGE_MISSING, reference));
             return MigrationStageOutcome.ok(issues);
@@ -132,10 +132,27 @@ public class ConfluenceDcVerifyHandler implements MigrationStageHandler {
         if (staged.isEmpty()) {
             return List.of();
         }
+        // 첨부 전량을 문서 조회에 싣지 않고 키셋으로 넘긴다(E-2.7 — 첨부 1만 개 문서도 응답이 작다).
         Set<String> actual = new LinkedHashSet<>();
-        for (WikiImportApi.AttachmentView attachment : page.attachments()) {
-            if (attachment.checksum() != null) {
-                actual.add(attachment.checksum().toLowerCase(Locale.ROOT));
+        if (!page.attachments().isEmpty() || page.attachmentCount() == 0) {
+            for (WikiImportApi.AttachmentView attachment : page.attachments()) {
+                if (attachment.checksum() != null) {
+                    actual.add(attachment.checksum().toLowerCase(Locale.ROOT));
+                }
+            }
+        } else {
+            long after = 0;
+            while (true) {
+                WikiImportApi.AttachmentPage batch = wiki.attachments(work.requestedBy(), page.pageId(), after, 1000);
+                for (WikiImportApi.AttachmentView attachment : batch.attachments()) {
+                    if (attachment.checksum() != null) {
+                        actual.add(attachment.checksum().toLowerCase(Locale.ROOT));
+                    }
+                }
+                if (batch.nextAfter() == null) {
+                    break;
+                }
+                after = batch.nextAfter();
             }
         }
         List<MigrationStageIssue> issues = new ArrayList<>();

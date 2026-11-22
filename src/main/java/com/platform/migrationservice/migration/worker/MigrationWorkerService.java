@@ -54,6 +54,9 @@ public class MigrationWorkerService {
     /** 노드가 죽어 lease가 만료된 item을 회수했을 때 남기는 코드. */
     public static final String LEASE_EXPIRED = "WORKER_LEASE_EXPIRED";
 
+    /** 색인 보류 잡의 마감 재색인 요청이 실패했다 — 옮긴 문서가 검색에 안 잡힌다. */
+    public static final String REINDEX_FAILED = "REINDEX_FAILED";
+
     private static final Duration DEFER_MIN = Duration.ofSeconds(30);
     private static final Duration DEFER_MAX = Duration.ofMinutes(10);
 
@@ -69,6 +72,7 @@ public class MigrationWorkerService {
     private final JdbcTemplate jdbc;
     private final MigrationMetrics metrics;
     private final MigrationPayloadStore payloads;
+    private final com.platform.migrationservice.wiki.WikiImportApi wiki;
     private final TransactionTemplate tx;
     private final boolean linkFixupAsync;
     private final ExecutorService linkFixupExecutor = Executors.newSingleThreadExecutor(runnable -> {
@@ -82,6 +86,7 @@ public class MigrationWorkerService {
                                   MigrationRetryPolicy retryPolicy, MigrationWorkerProperties properties,
                                   MigrationLinkFixupService linkFixup, MigrationJobIssueWriter jobIssues,
                                   JdbcTemplate jdbc, MigrationMetrics metrics, MigrationPayloadStore payloads,
+                                  com.platform.migrationservice.wiki.WikiImportApi wiki,
                                   PlatformTransactionManager transactionManager,
                                   @Value("${platform.migration.worker.link-fixup-async:true}") boolean linkFixupAsync) {
         this.jobs = jobs;
@@ -96,6 +101,7 @@ public class MigrationWorkerService {
         this.jdbc = jdbc;
         this.metrics = metrics;
         this.payloads = payloads;
+        this.wiki = wiki;
         this.tx = new TransactionTemplate(transactionManager);
         this.linkFixupAsync = linkFixupAsync;
     }
@@ -304,6 +310,37 @@ public class MigrationWorkerService {
             log.warn("이관 링크 정리에 실패했다 — 잡 결과는 그대로 둔다: job={}", jobId, exception);
             jobIssues.record(jobId, MigrationIssueSeverity.ERROR,
                     MigrationJobIssueWriter.LINK_FIXUP_FAILED, "job:" + jobId);
+        }
+        reindexDeferred(jobId);
+    }
+
+    /**
+     * 색인을 보류한 잡이면 대상 스페이스마다 재색인 한 번(E-2.8, S-50). 링크 정리 성패와 무관하게 부른다 —
+     * 안 부르면 옮긴 문서가 검색에 영영 안 잡힌다. 실패는 잡 이슈로 남긴다(관리자가 다시 돌릴 수 있게).
+     */
+    void reindexDeferred(long jobId) {
+        MigrationJob job = jobs.findById(jobId).orElse(null);
+        if (job == null || job.getMode() != MigrationJobMode.IMPORT
+                || !MigrationJobOptions.parse(job.getOptionsJson()).deferIndexing()) {
+            return;
+        }
+        if (counters.read(jobId).count("PAGE", MigrationItemStatus.COMPLETED) == 0) {
+            return; // 위키에 쓴 문서가 없다 — 다시 색인할 것도 없다
+        }
+        java.util.Set<Long> spaces = new java.util.LinkedHashSet<>();
+        if (job.getTargetSpaceId() != null) {
+            spaces.add(job.getTargetSpaceId());
+        }
+        spaces.addAll(jdbc.queryForList(
+                "SELECT target_space_id FROM migration_space_mapping WHERE job_id = ? AND target_space_id IS NOT NULL",
+                Long.class, jobId));
+        for (Long spaceId : spaces) {
+            try {
+                wiki.reindexSpace(job.getRequestedBy(), spaceId);
+            } catch (RuntimeException e) {
+                log.warn("마감 재색인 요청 실패: job={} space={}", jobId, spaceId, e);
+                jobIssues.record(jobId, MigrationIssueSeverity.ERROR, REINDEX_FAILED, "space:" + spaceId);
+            }
         }
     }
 

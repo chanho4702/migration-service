@@ -73,6 +73,8 @@ public class WikiImportClient implements WikiImportApi {
         putNullable(body, "sourceUrl", page.sourceUrl());
         putNullable(body, "sortOrder", page.sortOrder());
         body.set("labels", stringArray(page.labels()));
+        putNullable(body, "importKey", page.importKey());
+        putNullable(body, "historySlots", page.historySlots());
         if (!page.revisions().isEmpty()) {
             ArrayNode revisions = body.putArray("revisions");
             for (NewRevision revision : page.revisions()) {
@@ -114,7 +116,8 @@ public class WikiImportClient implements WikiImportApi {
                 issues.add(new WriteIssue(issue.path("severity").asText("WARNING"), code));
             }
         }
-        return new PageWritten(node.path("pageId").asLong(), node.path("version").asInt(1), issues);
+        return new PageWritten(node.path("pageId").asLong(), node.path("version").asInt(1), issues,
+                node.hasNonNull("outcome") ? node.get("outcome").asText() : null);
     }
 
     @Override
@@ -212,7 +215,13 @@ public class WikiImportClient implements WikiImportApi {
 
     @Override
     public Optional<ImportedPageView> getPage(long actorId, long pageId) {
-        HttpResponse<String> response = call(baseRequest("/pages/" + pageId, actorId).GET().build());
+        return getPage(actorId, pageId, true);
+    }
+
+    @Override
+    public Optional<ImportedPageView> getPage(long actorId, long pageId, boolean includeAttachments) {
+        HttpResponse<String> response = call(baseRequest("/pages/" + pageId
+                + (includeAttachments ? "" : "?includeAttachments=false"), actorId).GET().build());
         if (response.statusCode() == 404) {
             return Optional.empty();
         }
@@ -225,7 +234,8 @@ public class WikiImportClient implements WikiImportApi {
         List<AttachmentView> attachments = new ArrayList<>();
         for (JsonNode attachment : node.path("attachments")) {
             attachments.add(new AttachmentView(attachment.path("id").asLong(),
-                    attachment.path("filename").asText(""), attachment.path("checksum").asText(null)));
+                    attachment.path("filename").asText(""), attachment.path("checksum").asText(null),
+                    attachment.hasNonNull("sizeBytes") ? attachment.get("sizeBytes").asLong() : null));
         }
         JsonNode parent = node.get("parentId");
         return Optional.of(new ImportedPageView(node.path("pageId").asLong(pageId),
@@ -233,7 +243,9 @@ public class WikiImportClient implements WikiImportApi {
                 node.path("title").asText(""), typeOf(node.path("type").asText("")),
                 node.path("contentLength").asInt(0), node.path("version").asInt(1),
                 node.path("sortOrder").asLong(0), labels, attachments,
-                node.path("commentCount").asLong(0)));
+                node.path("commentCount").asLong(0),
+                node.hasNonNull("attachmentCount") ? node.get("attachmentCount").asLong() : attachments.size(),
+                node.hasNonNull("importKey") ? node.get("importKey").asText() : null));
     }
 
     @Override
@@ -268,6 +280,157 @@ public class WikiImportClient implements WikiImportApi {
                 node.path("key").asText(""), node.path("name").asText("")));
     }
 
+    // -- W3 확장 --------------------------------------------------------
+
+    @Override
+    public List<String> appendRevisions(long actorId, long pageId, List<RevisionChunkEntry> revisions) {
+        ObjectNode body = json.createObjectNode();
+        ArrayNode array = body.putArray("revisions");
+        for (RevisionChunkEntry r : revisions) {
+            ObjectNode node = array.addObject();
+            node.put("position", r.position());
+            putNullable(node, "title", r.title());
+            node.put("content", r.content());
+            putNullable(node, "editorId", r.editorId());
+            putNullable(node, "editorName", r.editorName());
+            putNullable(node, "savedAt", r.savedAt() == null ? null : r.savedAt().toString());
+            putNullable(node, "changeNote", r.changeNote());
+        }
+        JsonNode response = parse(send(jsonRequest("/pages/" + pageId + "/revisions:batch", actorId, "POST", body))
+                .body());
+        List<String> outcomes = new ArrayList<>();
+        response.path("results").forEach(r -> outcomes.add(r.path("outcome").asText("")));
+        return outcomes;
+    }
+
+    @Override
+    public List<BatchCommentResult> createComments(long actorId, long pageId, List<BatchComment> comments) {
+        ObjectNode body = json.createObjectNode();
+        ArrayNode array = body.putArray("comments");
+        for (BatchComment c : comments) {
+            ObjectNode node = array.addObject();
+            node.put("importKey", c.importKey());
+            putNullable(node, "parentCommentId", c.parentCommentId());
+            putNullable(node, "parentImportKey", c.parentImportKey());
+            putNullable(node, "authorId", c.authorId());
+            putNullable(node, "authorName", c.authorName());
+            node.put("body", c.body());
+            node.put("createdAt", (c.createdAt() == null ? Instant.now() : c.createdAt()).toString());
+        }
+        JsonNode response = parse(send(jsonRequest("/pages/" + pageId + "/comments:batch", actorId, "POST", body))
+                .body());
+        List<BatchCommentResult> results = new ArrayList<>();
+        for (JsonNode r : response.path("results")) {
+            results.add(new BatchCommentResult(r.path("importKey").asText(null),
+                    r.hasNonNull("commentId") ? r.get("commentId").asLong() : null, r.path("outcome").asText("")));
+        }
+        return results;
+    }
+
+    @Override
+    public PagesExist pagesExist(long actorId, java.util.Collection<Long> ids, java.util.Collection<String> importKeys) {
+        ObjectNode body = json.createObjectNode();
+        ArrayNode idArray = body.putArray("ids");
+        ids.forEach(idArray::add);
+        ArrayNode keyArray = body.putArray("importKeys");
+        importKeys.forEach(keyArray::add);
+        JsonNode response = parse(send(jsonRequest("/pages:exists", actorId, "POST", body)).body());
+        java.util.Set<Long> existing = new java.util.HashSet<>();
+        response.path("existing").forEach(n -> existing.add(n.asLong()));
+        java.util.Map<String, Long> byKey = new java.util.LinkedHashMap<>();
+        response.path("byImportKey").fields().forEachRemaining(e -> byKey.put(e.getKey(), e.getValue().asLong()));
+        return new PagesExist(existing, byKey);
+    }
+
+    @Override
+    public AttachmentPage attachments(long actorId, long pageId, long after, int limit) {
+        JsonNode response = parse(send(baseRequest("/pages/" + pageId + "/attachments?after=" + after + "&limit=" + limit,
+                actorId).GET().build()).body());
+        List<AttachmentView> rows = new ArrayList<>();
+        for (JsonNode a : response.path("attachments")) {
+            rows.add(new AttachmentView(a.path("id").asLong(), a.path("filename").asText(""),
+                    a.path("checksum").asText(null), a.hasNonNull("sizeBytes") ? a.get("sizeBytes").asLong() : null));
+        }
+        return new AttachmentPage(rows, response.hasNonNull("nextAfter") ? response.get("nextAfter").asLong() : null);
+    }
+
+    @Override
+    public SpaceCreated createSpace(long actorId, String key, String name) {
+        ObjectNode body = json.createObjectNode();
+        body.put("key", key);
+        body.put("name", name);
+        body.putNull("description");
+        JsonNode n = parse(send(jsonRequest("/spaces", actorId, "POST", body)).body());
+        return new SpaceCreated(n.path("spaceId").asLong(), n.path("key").asText(key), n.path("name").asText(name),
+                n.path("outcome").asText(""), n.path("adminGranted").asBoolean(false));
+    }
+
+    @Override
+    public Optional<SpaceStats> spaceStats(long actorId, long spaceId) {
+        HttpResponse<String> response = call(baseRequest("/spaces/" + spaceId + "/stats", actorId).GET().build());
+        if (response.statusCode() == 404) {
+            return Optional.empty();
+        }
+        checkStatus(response);
+        JsonNode n = parse(response.body());
+        return Optional.of(new SpaceStats(n.path("spaceId").asLong(spaceId), n.path("pageCount").asLong(),
+                n.path("importedPageCount").asLong(), n.path("attachmentCount").asLong(),
+                n.path("attachmentBytes").asLong(), n.path("commentCount").asLong(), n.path("revisionCount").asLong(),
+                n.path("openUploadSessions").asLong()));
+    }
+
+    @Override
+    public void reindexSpace(long actorId, long spaceId) {
+        send(jsonRequest("/spaces/" + spaceId + "/reindex", actorId, "POST", json.createObjectNode()));
+    }
+
+    @Override
+    public KeysetPage<ImportedPageRow> importedPages(long actorId, long spaceId, long after, int limit) {
+        JsonNode n = parse(send(baseRequest("/spaces/" + spaceId + "/imported-pages?after=" + after + "&limit=" + limit,
+                actorId).GET().build()).body());
+        List<ImportedPageRow> rows = new ArrayList<>();
+        for (JsonNode p : n.path("pages")) {
+            JsonNode parent = p.get("parentId");
+            String updated = p.hasNonNull("updatedAt") ? p.get("updatedAt").asText() : null;
+            rows.add(new ImportedPageRow(p.path("pageId").asLong(), p.path("importKey").asText(null),
+                    parent == null || parent.isNull() ? null : parent.asLong(), p.path("title").asText(""),
+                    p.path("type").asText("page"), p.path("version").asInt(1),
+                    updated == null ? null : Instant.parse(updated)));
+        }
+        return new KeysetPage<>(rows, n.hasNonNull("nextAfter") ? n.get("nextAfter").asLong() : null);
+    }
+
+    @Override
+    public KeysetPage<ImportedAttachmentRow> importedAttachments(long actorId, long spaceId, long after, int limit) {
+        JsonNode n = parse(send(baseRequest("/spaces/" + spaceId + "/imported-attachments?after=" + after + "&limit="
+                + limit, actorId).GET().build()).body());
+        List<ImportedAttachmentRow> rows = new ArrayList<>();
+        for (JsonNode a : n.path("attachments")) {
+            rows.add(new ImportedAttachmentRow(a.path("attachmentId").asLong(), a.path("pageId").asLong(),
+                    a.path("importKey").asText(null), a.path("filename").asText(""), a.path("sizeBytes").asLong(),
+                    a.path("sha256").asText(null)));
+        }
+        return new KeysetPage<>(rows, n.hasNonNull("nextAfter") ? n.get("nextAfter").asLong() : null);
+    }
+
+    @Override
+    public Trashed trashPage(long actorId, long pageId, String expectedImportKey, boolean cascade) {
+        ObjectNode body = json.createObjectNode();
+        putNullable(body, "expectedImportKey", expectedImportKey);
+        body.put("cascade", cascade);
+        HttpResponse<String> response = call(jsonRequest("/pages/" + pageId + "/trash", actorId, "POST", body));
+        if (response.statusCode() == 404) {
+            return new Trashed(pageId, "GONE", List.of(), List.of());
+        }
+        checkStatus(response);
+        JsonNode n = parse(response.body());
+        List<Long> trashed = new ArrayList<>();
+        n.path("trashedIds").forEach(x -> trashed.add(x.asLong()));
+        List<Long> promoted = new ArrayList<>();
+        n.path("promotedIds").forEach(x -> promoted.add(x.asLong()));
+        return new Trashed(n.path("pageId").asLong(pageId), n.path("outcome").asText(""), trashed, promoted);
+    }
+
     @Override
     public Optional<StorageInfo> storageInfo(long actorId) {
         HttpResponse<String> response = call(baseRequest("/storage-info", actorId).GET().build());
@@ -293,6 +456,9 @@ public class WikiImportClient implements WikiImportApi {
                 .header("Accept", "application/json");
         if (!properties.internalToken().isBlank()) {
             builder.header(INTERNAL_TOKEN_HEADER, properties.internalToken());
+        }
+        if (ImportRequestContext.deferIndexing()) {
+            builder.header("X-Import-Defer-Indexing", "true");
         }
         return builder;
     }
@@ -350,6 +516,10 @@ public class WikiImportClient implements WikiImportApi {
         if (status == 404) {
             log.warn("위키 import API 대상 없음: path={} error={}", path, message);
             throw MigrationStageException.permanent(WikiImportCodes.NOT_FOUND);
+        }
+        if (status == 409) {
+            log.warn("위키 import API 상태 충돌: path={} error={}", path, message);
+            throw MigrationStageException.permanent(WikiImportCodes.CONFLICT);
         }
         log.error("위키 import API 거부: status={} path={} error={}", status, path, message);
         throw MigrationStageException.permanent(WikiImportCodes.REJECTED);

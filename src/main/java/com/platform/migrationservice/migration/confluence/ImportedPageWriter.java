@@ -35,7 +35,12 @@ public class ImportedPageWriter {
     /** page.title은 varchar(255)다 — 넘치면 저장 자체가 실패하므로 잘라서라도 옮긴다. */
     public static final int MAX_TITLE_LENGTH = 255;
 
+    /** revisions:batch 한 요청의 상한 — 위키는 100건, 엔진은 본문 합계 약 8MB로도 끊는다(E-2.5). */
+    static final int REVISION_CHUNK_COUNT = 100;
+    static final long REVISION_CHUNK_BYTES = 8L * 1024 * 1024;
+
     private final WikiImportApi wiki;
+    private final com.platform.migrationservice.wiki.WikiUploadClient wikiInfo;
 
     /**
      * 새 문서를 만든다.
@@ -59,6 +64,8 @@ public class ImportedPageWriter {
             revisions.add(new WikiImportApi.NewRevision(version++, revisionTitle, revision.markdown(),
                     null, revision.editorName(), revision.savedAt(), revision.changeNote()));
         }
+        // 새 위키는 이력을 청크로 받는다(S-06) — 문서 생성 요청에 k판을 다 싣지 않는다. 옛 위키는 예전처럼.
+        boolean chunked = !revisions.isEmpty() && source.importKey() != null && !wikiInfo.info(actorId).legacy();
 
         WikiImportApi.PageWritten created = wiki.createPage(actorId, new WikiImportApi.NewPage(
                 source.spaceId(), source.parentId(), source.type(), title, source.markdown(),
@@ -70,7 +77,11 @@ public class ImportedPageWriter {
                 source.authorMapped() ? null : source.sourceUrl(),
                 // sortOrder를 주지 않으면 위키가 형제 맨 뒤에 붙인다 — 그것이 M1 규칙(발견 순서)이다.
                 source.siblingOrder() == null ? null : source.siblingOrder().longValue(),
-                source.labels(), revisions));
+                source.labels(), chunked ? List.of() : revisions, source.importKey(),
+                chunked ? revisions.size() : null));
+        if (chunked) {
+            appendHistory(actorId, created.pageId(), revisions);
+        }
         issues.addAll(reported(created, source.externalObjectId()));
         return new ImportResult(created.pageId(), issues);
     }
@@ -93,6 +104,29 @@ public class ImportedPageWriter {
         issues.addAll(reported(written, source.externalObjectId()));
         resequence(actorId, pageId, source.siblingOrder());
         return new ImportResult(pageId, issues);
+    }
+
+    /**
+     * 이력을 청크로 채운다(position 1 = 가장 오래된 판). 같은 position은 위키가 EXISTING으로 지나가므로
+     * 재전송이 멱등이다 — 문서가 EXISTING으로 돌아온 재시도도 그대로 부른다.
+     */
+    private void appendHistory(long actorId, long pageId, List<WikiImportApi.NewRevision> revisions) {
+        List<WikiImportApi.RevisionChunkEntry> chunk = new ArrayList<>();
+        long bytes = 0;
+        for (WikiImportApi.NewRevision revision : revisions) {
+            long size = revision.content() == null ? 0 : revision.content().length() * 3L;
+            if (!chunk.isEmpty() && (chunk.size() >= REVISION_CHUNK_COUNT || bytes + size > REVISION_CHUNK_BYTES)) {
+                wiki.appendRevisions(actorId, pageId, chunk);
+                chunk = new ArrayList<>();
+                bytes = 0;
+            }
+            chunk.add(new WikiImportApi.RevisionChunkEntry(revision.version(), revision.title(), revision.content(),
+                    revision.editorId(), revision.editorName(), revision.savedAt(), revision.changeNote()));
+            bytes += size;
+        }
+        if (!chunk.isEmpty()) {
+            wiki.appendRevisions(actorId, pageId, chunk);
+        }
     }
 
     /**
@@ -159,12 +193,22 @@ public class ImportedPageWriter {
                                /** 원본이 블로그 글이면 BLOG(M3 §5.1). 트리에 넣으면 날짜순 글이 폴더 밑에 박힌다. */
                                WikiImportApi.ImportedPageType type,
                                /** 함께 옮길 지난 버전. 오래된 것부터다. 비어 있으면 현재본만 남는다. */
-                               List<ImportedRevision> history) {
+                               List<ImportedRevision> history,
+                               /** 문서 멱등 키(E-2.0). 응답이 유실된 재시도가 같은 문서를 돌려받는다(S-42). */
+                               String importKey) {
 
         public ImportedPage {
             labels = labels == null ? List.of() : List.copyOf(labels);
             history = history == null ? List.of() : List.copyOf(history);
             type = type == null ? WikiImportApi.ImportedPageType.PAGE : type;
+        }
+
+        public ImportedPage(long spaceId, Long parentId, String externalObjectId, String title, String markdown,
+                            long authorId, String authorDisplayName, boolean authorMapped, String sourceUrl,
+                            Instant createdAt, Instant updatedAt, List<String> labels, Integer siblingOrder,
+                            WikiImportApi.ImportedPageType type, List<ImportedRevision> history) {
+            this(spaceId, parentId, externalObjectId, title, markdown, authorId, authorDisplayName, authorMapped,
+                    sourceUrl, createdAt, updatedAt, labels, siblingOrder, type, history, null);
         }
     }
 

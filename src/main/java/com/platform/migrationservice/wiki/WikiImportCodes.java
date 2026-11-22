@@ -18,6 +18,9 @@ public final class WikiImportCodes {
      */
     public static final String REJECTED = "WIKI_IMPORT_REJECTED";
 
+    /** 위키 상태 충돌(409) — 휴지통 이동의 키 불일치·사람 문서 등. 다시 해도 같다. */
+    public static final String CONFLICT = "WIKI_IMPORT_CONFLICT";
+
     /** 대상 문서·스페이스가 위키에 없다. 사람이 지웠거나 잡 설정이 틀렸다. */
     public static final String NOT_FOUND = "WIKI_IMPORT_NOT_FOUND";
 

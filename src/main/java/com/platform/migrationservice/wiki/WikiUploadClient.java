@@ -316,7 +316,7 @@ public class WikiUploadClient {
     }
 
     private static void deferIndexing(HttpRequest.Builder builder, boolean defer) {
-        if (defer) {
+        if (defer || ImportRequestContext.deferIndexing()) {
             builder.header("X-Import-Defer-Indexing", "true");
         }
     }

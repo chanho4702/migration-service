@@ -1,5 +1,7 @@
 package com.platform.migrationservice.migration.confluence.comment;
 
+import com.platform.migrationservice.migration.ImportKeys;
+
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.migrationservice.migration.MigrationPayloadStore;
@@ -50,6 +52,7 @@ public class MigrationCommentImporter {
     private final WikiImportApi wiki;
     private final MigrationPrincipalResolver principals;
     private final ObjectMapper objectMapper;
+    private final com.platform.migrationservice.wiki.WikiUploadClient wikiInfo;
 
     /**
      * @param requesterId 잡 요청자 — 원본 작성자를 우리 계정으로 못 찾은 댓글의 작성자 id가 된다
@@ -65,6 +68,9 @@ public class MigrationCommentImporter {
         // 댓글마다 org를 왕복하지 않는다 — 한 문서의 대화는 같은 사람들이 반복해서 등장한다.
         principals.warmUp(entries.stream().map(MigrationCommentImporter::sourceUserOf).toList(),
                 List.of());
+        if (!wikiInfo.info(requesterId).legacy()) {
+            return importBatched(work, pageId, requesterId, entries);
+        }
         List<MigrationStageIssue> issues = new ArrayList<>();
         Map<String, Long> targetIds = existing(work, entries);
 
@@ -87,6 +93,71 @@ public class MigrationCommentImporter {
                         "comment:" + entry.id()));
             }
             create(work, pageId, requesterId, entry, parentTargetId, targetIds, issues);
+        }
+        return issues;
+    }
+
+    /** 한 요청 상한(E-2.6). */
+    static final int BATCH = 200;
+
+    /**
+     * 배치 경로(E-2.6·S-07·S-43). 멱등은 위키의 댓글 키(import_origin)가 맡는다 — 같은 키는 EXISTING으로
+     * 지나가고, 사람이 지운 댓글은 DELETED로 와서 되살리지 않는다. 그래서 댓글마다 "아직 있나"를 묻지 않는다.
+     * 최상위를 먼저 보내고 답글은 parentImportKey로 부모를 가리킨다.
+     */
+    private List<MigrationStageIssue> importBatched(MigrationStageWork work, long pageId, long requesterId,
+                                                    List<MigrationCommentPayload.Entry> entries) {
+        List<MigrationStageIssue> issues = new ArrayList<>();
+        java.util.Set<String> sendable = new java.util.HashSet<>();
+        for (MigrationCommentPayload.Entry entry : entries) {
+            if (entry.markdown() != null && !entry.markdown().trim().isEmpty()) {
+                sendable.add(entry.id());
+            } else {
+                issues.add(MigrationStageIssue.warning(ConfluenceDcIssues.COMMENT_NOT_MIGRATED,
+                        "comment:" + entry.id()));
+            }
+        }
+        List<WikiImportApi.BatchComment> ordered = new ArrayList<>();
+        Map<String, String> sourceIdByKey = new LinkedHashMap<>();
+        for (boolean replies : new boolean[]{false, true}) {
+            for (MigrationCommentPayload.Entry entry : entries) {
+                if (!sendable.contains(entry.id()) || (entry.parentId() != null) != replies) {
+                    continue;
+                }
+                String parentKey = null;
+                if (entry.parentId() != null) {
+                    if (sendable.contains(entry.parentId())) {
+                        parentKey = ImportKeys.comment(work.provider(), work.sourceInstanceId(), entry.parentId());
+                    } else {
+                        issues.add(MigrationStageIssue.warning(ConfluenceDcIssues.COMMENT_REPLY_FLATTENED,
+                                "comment:" + entry.id()));
+                    }
+                }
+                Optional<Long> mappedAuthor = principals.resolveUser(sourceUserOf(entry));
+                String key = ImportKeys.comment(work.provider(), work.sourceInstanceId(), entry.id());
+                sourceIdByKey.put(key, entry.id());
+                ordered.add(new WikiImportApi.BatchComment(key, null, parentKey, mappedAuthor.orElse(null),
+                        mappedAuthor.isPresent() ? null : entry.authorName(), entry.markdown().trim(),
+                        parseInstant(entry.createdAt())));
+            }
+        }
+        for (int from = 0; from < ordered.size(); from += BATCH) {
+            List<WikiImportApi.BatchCommentResult> results = wiki.createComments(requesterId, pageId,
+                    ordered.subList(from, Math.min(ordered.size(), from + BATCH)));
+            for (WikiImportApi.BatchCommentResult result : results) {
+                String sourceId = sourceIdByKey.get(result.importKey());
+                switch (result.outcome()) {
+                    case "CREATED", "EXISTING" -> {
+                        if (sourceId != null && result.commentId() != null) {
+                            mappingWriter.upsertComment(work.provider(), work.sourceInstanceId(), sourceId,
+                                    checksumOf(sourceId), result.commentId(), work.jobId());
+                        }
+                    }
+                    case "DELETED" -> { } // 사람이 지웠다 — 되살리지 않는다(위키 판정).
+                    default -> issues.add(MigrationStageIssue.warning(ConfluenceDcIssues.COMMENT_NOT_MIGRATED,
+                            "comment:" + sourceId));
+                }
+            }
         }
         return issues;
     }

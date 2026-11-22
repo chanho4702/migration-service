@@ -424,6 +424,7 @@ public class MigrationJobService {
             // 항목 0으로 시작하면 job이 즉시 COMPLETED로 마감돼 "성공적으로 아무것도 안 옮겼다"가 된다.
             throw new IllegalArgumentException(MIGRATION_NOTHING_DISCOVERED);
         }
+        createMappedSpaces(job);
         job.start(now);
         return MigrationJobResponse.from(job, itemCount);
     }
@@ -437,6 +438,30 @@ public class MigrationJobService {
         job.cancel(now);
         forgetCredentialsIfRequested(job, now);
         return MigrationJobResponse.from(job, counters.read(jobId).total("PAGE"));
+    }
+
+    /**
+     * "새로 만들기" 스페이스 매핑을 위키에 만든다(E-2.8, 키 멱등 — 같은 키가 있으면 그 스페이스를 쓴다).
+     * 시작 전에 해 두어야 공급자 handler가 대상 id를 바로 쓴다.
+     */
+    private void createMappedSpaces(MigrationJob job) {
+        for (MigrationSpaceMapping mapping : spaceMappings.findByKeyJobIdOrderByKeySourceSpaceKeyAsc(job.getId())) {
+            if (mapping.getTargetSpaceId() != null || mapping.getCreateSpaceKey() == null) {
+                continue;
+            }
+            try {
+                WikiImportApi.SpaceCreated created = wiki.createSpace(job.getRequestedBy(),
+                        mapping.getCreateSpaceKey(), mapping.getCreateSpaceName() == null
+                                ? mapping.getCreateSpaceKey() : mapping.getCreateSpaceName());
+                mapping.bindCreatedSpace(created.spaceId());
+                spaceMappings.save(mapping);
+            } catch (MigrationStageException e) {
+                if (WikiImportCodes.UNAVAILABLE.equals(e.getCode())) {
+                    throw new ServiceUnavailableException("위키에 연결할 수 없습니다");
+                }
+                throw new IllegalArgumentException("대상 스페이스를 만들 수 없습니다: " + mapping.getCreateSpaceKey());
+            }
+        }
     }
 
     /** 일시정지(전환일 운영). 진행 중이던 항목은 끝까지 가고 새로 집지 않는다. */

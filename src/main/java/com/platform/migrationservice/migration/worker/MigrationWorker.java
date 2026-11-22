@@ -1,6 +1,7 @@
 package com.platform.migrationservice.migration.worker;
 
 import com.platform.migrationservice.migration.ledger.LeaseHeartbeat;
+import com.platform.migrationservice.wiki.ImportRequestContext;
 import com.platform.migrationservice.migration.model.MigrationJob;
 import com.platform.migrationservice.migration.model.MigrationJobStatus;
 import com.platform.migrationservice.migration.repository.MigrationJobRepository;
@@ -37,6 +38,7 @@ public class MigrationWorker {
     private final MigrationJobRepository jobs;
     private final MigrationWorkerProperties properties;
     private final LeaseHeartbeat heartbeat;
+    private final JobOptionsCache options;
 
     /** RUNNING job을 훑어 한 tick 분량을 처리한다(동기). 처리한 item 수를 돌려준다. */
     public int runOnce(Supplier<Instant> clock) {
@@ -76,6 +78,8 @@ public class MigrationWorker {
     public void process(MigrationStageWork work, Supplier<Instant> clock) {
         MDC.put("migrationJob", String.valueOf(work.jobId()));
         MDC.put("migrationItem", String.valueOf(work.itemId()));
+        // 색인 보류(E-2.0): 이 항목의 위키 쓰기는 색인 이벤트를 내지 않고, 잡 마감에 스페이스 재색인 한 번.
+        ImportRequestContext.deferIndexing(!work.dryRun() && options.get(work.jobId()).deferIndexing());
         try (LeaseHeartbeat.Lease lease = heartbeat.hold("migration_item", work.jobId(), work.itemId(),
                 work.claimToken())) {
             try {
@@ -102,6 +106,7 @@ public class MigrationWorker {
                 worker.recordFailure(work, MigrationStageException.retryable(UNEXPECTED_FAILURE), clock.get());
             }
         } finally {
+            ImportRequestContext.clear();
             MDC.remove("migrationJob");
             MDC.remove("migrationItem");
         }

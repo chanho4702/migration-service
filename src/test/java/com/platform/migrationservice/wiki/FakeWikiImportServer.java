@@ -99,6 +99,14 @@ public class FakeWikiImportServer {
         failAtPart = 0;
         verifyAsync = false;
         legacyStorageInfo = false;
+        commentOrigins.clear();
+        spaceKeys.clear();
+        deferredWrites.set(0);
+        indexedWrites.set(0);
+        reindexRequests.clear();
+        existsCalls.set(0);
+        revisionBatches.set(0);
+        commentBatches.set(0);
     }
 
     /** 다음 요청 한 건만 이 상태로 거절한다(예: 503 — 위키가 잠깐 죽은 상황). */
@@ -220,7 +228,8 @@ public class FakeWikiImportServer {
     }
 
     private void route(HttpExchange exchange, String method, String[] segments) throws IOException {
-        if (routeUploads(exchange, method, segments)) {
+        countWrite(exchange, method);
+        if (routeUploads(exchange, method, segments) || routeW3(exchange, method, segments)) {
             return;
         }
         if (segments.length == 1 && segments[0].equals("pages") && method.equals("POST")) {
@@ -308,6 +317,21 @@ public class FakeWikiImportServer {
             respondError(exchange, 404, "스페이스를 찾을 수 없습니다: " + spaceId);
             return;
         }
+        String importKey = nullableText(body, "importKey");
+        if (importKey != null) {
+            FakePage existing = pages.values().stream().filter(p -> importKey.equals(p.importKey) && !p.trashed)
+                    .findFirst().orElse(null);
+            if (existing != null) {
+                respond(exchange, 200, "{\"pageId\":" + existing.id + ",\"version\":" + existing.version
+                        + ",\"outcome\":\"EXISTING\",\"issues\":[]}");
+                return;
+            }
+        }
+        Integer historySlots = body.hasNonNull("historySlots") ? body.get("historySlots").asInt() : null;
+        if (historySlots != null && body.path("revisions").size() > 0) {
+            respondError(exchange, 400, "revisions와 historySlots는 함께 보낼 수 없습니다");
+            return;
+        }
         long pageId = pageIds.incrementAndGet();
         FakePage page = new FakePage(pageId, spaceId, nullableLong(body, "parentId"),
                 body.path("type").asText("page").toLowerCase(Locale.ROOT),
@@ -333,6 +357,11 @@ public class FakeWikiImportServer {
                     nullableText(revision, "editorName"), nullableText(revision, "changeNote"),
                     instantOrNull(nullableText(revision, "savedAt"))));
         }
+        if (historySlots != null) {
+            version = historySlots;
+            page.historySlots = historySlots;
+        }
+        page.importKey = importKey;
         version++;
         page.version = version;
         // 현재본 리비전의 편집자 이름은 imported_author_name과 같은 값이다 — 대조된 작성자는
@@ -342,7 +371,7 @@ public class FakeWikiImportServer {
         pages.put(pageId, page);
 
         respond(exchange, 201, "{\"pageId\":" + pageId + ",\"version\":" + version
-                + ",\"issues\":[]}");
+                + ",\"outcome\":\"CREATED\",\"issues\":[]}");
     }
 
     private void updatePage(HttpExchange exchange, long pageId) throws IOException {
@@ -487,7 +516,7 @@ public class FakeWikiImportServer {
 
     private void readPage(HttpExchange exchange, long pageId) throws IOException {
         FakePage page = pages.get(pageId);
-        if (page == null) {
+        if (page == null || page.trashed) {
             respondError(exchange, 404, "문서를 찾을 수 없습니다: " + pageId);
             return;
         }
@@ -500,11 +529,14 @@ public class FakeWikiImportServer {
                 .append(",\"version\":").append(page.version)
                 .append(",\"sortOrder\":").append(page.sortOrder)
                 .append(",\"commentCount\":").append(commentsOf(pageId).size())
+                .append(",\"attachmentCount\":").append(page.attachments.size())
+                .append(",\"importKey\":").append(quote(page.importKey))
                 .append(",\"labels\":[");
         out.append(String.join(",", page.labels.stream().map(FakeWikiImportServer::quote).toList()));
         out.append("],\"attachments\":[");
         List<String> attachments = new ArrayList<>();
-        for (FakeAttachment attachment : page.attachments) {
+        boolean include = !"false".equals(queryParam(exchange, "includeAttachments"));
+        for (FakeAttachment attachment : include ? page.attachments : List.<FakeAttachment>of()) {
             attachments.add("{\"id\":" + attachment.id + ",\"filename\":" + quote(attachment.filename)
                     + ",\"checksum\":" + quote(attachment.checksum) + "}");
         }
@@ -1104,6 +1136,268 @@ public class FakeWikiImportServer {
         }
     }
 
+
+    // -- W3 계약(E-2.5~E-2.8, E-2.13, E-2.14) -------------------------------------------
+
+    private final Map<String, Long> commentOrigins = new LinkedHashMap<>();
+    private final Map<String, Long> spaceKeys = new LinkedHashMap<>();
+    /** 색인 보류 헤더가 붙은 쓰기 수 / 안 붙은 쓰기 수. */
+    public final java.util.concurrent.atomic.AtomicInteger deferredWrites = new java.util.concurrent.atomic.AtomicInteger();
+    public final java.util.concurrent.atomic.AtomicInteger indexedWrites = new java.util.concurrent.atomic.AtomicInteger();
+    public final List<Long> reindexRequests = java.util.Collections.synchronizedList(new ArrayList<>());
+    public final java.util.concurrent.atomic.AtomicInteger existsCalls = new java.util.concurrent.atomic.AtomicInteger();
+    public final java.util.concurrent.atomic.AtomicInteger revisionBatches = new java.util.concurrent.atomic.AtomicInteger();
+    public final java.util.concurrent.atomic.AtomicInteger commentBatches = new java.util.concurrent.atomic.AtomicInteger();
+
+    /** 사람이 문서를 휴지통에 보낸 상황(델타 시나리오). */
+    public void trash(long pageId) {
+        page(pageId).trashed = true;
+    }
+
+    /** 사람이 휴지통에서 복원한 상황. */
+    public void restore(long pageId) {
+        page(pageId).trashed = false;
+    }
+
+    private void countWrite(HttpExchange exchange, String method) {
+        if (method.equals("GET")) {
+            return;
+        }
+        if ("true".equals(exchange.getRequestHeaders().getFirst("X-Import-Defer-Indexing"))) {
+            deferredWrites.incrementAndGet();
+        } else {
+            indexedWrites.incrementAndGet();
+        }
+    }
+
+    private boolean routeW3(HttpExchange exchange, String method, String[] segments) throws IOException {
+        if (segments.length == 1 && segments[0].equals("pages:exists") && method.equals("POST")) {
+            existsCalls.incrementAndGet();
+            JsonNode body = readJson(exchange);
+            List<String> existing = new ArrayList<>();
+            for (JsonNode id : body.path("ids")) {
+                FakePage page = pages.get(id.asLong());
+                if (page != null && !page.trashed) {
+                    existing.add(String.valueOf(page.id));
+                }
+            }
+            List<String> byKey = new ArrayList<>();
+            for (JsonNode key : body.path("importKeys")) {
+                pages.values().stream().filter(p -> key.asText().equals(p.importKey) && !p.trashed).findFirst()
+                        .ifPresent(p -> byKey.add(quote(key.asText()) + ":" + p.id));
+            }
+            respond(exchange, 200, "{\"existing\":[" + String.join(",", existing) + "],\"byImportKey\":{"
+                    + String.join(",", byKey) + "}}");
+            return true;
+        }
+        if (segments.length == 3 && segments[0].equals("pages") && segments[2].equals("revisions:batch")
+                && method.equals("POST")) {
+            revisionBatches.incrementAndGet();
+            FakePage page = pages.get(Long.parseLong(segments[1]));
+            if (page == null) {
+                respondError(exchange, 404, "문서를 찾을 수 없습니다");
+                return true;
+            }
+            JsonNode body = readJson(exchange);
+            List<String> results = new ArrayList<>();
+            for (JsonNode r : body.path("revisions")) {
+                int position = r.path("position").asInt();
+                if (position < 1 || position > page.historySlots) {
+                    respondError(exchange, 400, "position이 범위를 벗어났습니다");
+                    return true;
+                }
+                boolean exists = page.revisions.stream().anyMatch(x -> x.version == position);
+                if (!exists) {
+                    page.revisions.add(new FakeRevision(position, r.hasNonNull("title") ? r.get("title").asText()
+                            : page.title, r.path("content").asText(""), nullableText(r, "editorName"),
+                            nullableText(r, "changeNote"), instantOrNull(nullableText(r, "savedAt"))));
+                    page.revisions.sort(Comparator.comparingInt(x -> x.version));
+                }
+                results.add("{\"position\":" + position + ",\"outcome\":" + quote(exists ? "EXISTING" : "CREATED") + "}");
+            }
+            respond(exchange, 200, "{\"pageId\":" + page.id + ",\"results\":[" + String.join(",", results) + "]}");
+            return true;
+        }
+        if (segments.length == 3 && segments[0].equals("pages") && segments[2].equals("comments:batch")
+                && method.equals("POST")) {
+            commentBatches.incrementAndGet();
+            long pageId = Long.parseLong(segments[1]);
+            if (!pages.containsKey(pageId)) {
+                respondError(exchange, 404, "문서를 찾을 수 없습니다");
+                return true;
+            }
+            JsonNode body = readJson(exchange);
+            List<String> results = new ArrayList<>();
+            for (JsonNode c : body.path("comments")) {
+                String key = c.path("importKey").asText();
+                Long known = commentOrigins.get(key);
+                String outcome;
+                Long commentId;
+                if (known != null) {
+                    commentId = known;
+                    outcome = comments.containsKey(known) ? "EXISTING" : "DELETED";
+                } else {
+                    Long parent = nullableLong(c, "parentCommentId");
+                    String parentKey = nullableText(c, "parentImportKey");
+                    if (parentKey != null) {
+                        parent = commentOrigins.get(parentKey);
+                    }
+                    if (parentKey != null && parent == null) {
+                        results.add("{\"importKey\":" + quote(key) + ",\"commentId\":null,\"outcome\":\"PARENT_NOT_FOUND\"}");
+                        continue;
+                    }
+                    commentId = commentIds.incrementAndGet();
+                    Long author = nullableLong(c, "authorId");
+                    comments.put(commentId, new FakeComment(commentId, pageId, parent,
+                            author == null ? lastActorId : author, author == null ? nullableText(c, "authorName") : null,
+                            c.path("body").asText(""), Instant.parse(c.path("createdAt").asText())));
+                    commentOrigins.put(key, commentId);
+                    outcome = "CREATED";
+                }
+                results.add("{\"importKey\":" + quote(key) + ",\"commentId\":" + commentId + ",\"outcome\":"
+                        + quote(outcome) + "}");
+            }
+            respond(exchange, 200, "{\"pageId\":" + pageId + ",\"results\":[" + String.join(",", results) + "]}");
+            return true;
+        }
+        if (segments.length == 3 && segments[0].equals("pages") && segments[2].equals("attachments")
+                && method.equals("GET")) {
+            FakePage page = pages.get(Long.parseLong(segments[1]));
+            if (page == null) {
+                respondError(exchange, 404, "문서를 찾을 수 없습니다");
+                return true;
+            }
+            long after = Long.parseLong(queryParam(exchange, "after").isBlank() ? "0" : queryParam(exchange, "after"));
+            int limit = Integer.parseInt(queryParam(exchange, "limit").isBlank() ? "200" : queryParam(exchange, "limit"));
+            List<FakeAttachment> rows = page.attachments.stream().filter(a -> a.id > after)
+                    .sorted(Comparator.comparingLong(a -> a.id)).limit(limit).toList();
+            List<String> out = new ArrayList<>();
+            for (FakeAttachment a : rows) {
+                out.add("{\"id\":" + a.id + ",\"filename\":" + quote(a.filename) + ",\"checksum\":" + quote(a.checksum)
+                        + ",\"sizeBytes\":" + a.size + ",\"contentType\":" + quote(a.contentType) + "}");
+            }
+            Long next = rows.size() == limit ? rows.get(rows.size() - 1).id : null;
+            respond(exchange, 200, "{\"attachments\":[" + String.join(",", out) + "],\"nextAfter\":" + next + "}");
+            return true;
+        }
+        if (segments.length == 3 && segments[0].equals("pages") && segments[2].equals("trash") && method.equals("POST")) {
+            FakePage page = pages.get(Long.parseLong(segments[1]));
+            if (page == null) {
+                respondError(exchange, 404, "문서를 찾을 수 없습니다");
+                return true;
+            }
+            JsonNode body = readJson(exchange);
+            String expected = nullableText(body, "expectedImportKey");
+            if (page.importKey == null || (expected != null && !expected.equals(page.importKey))) {
+                respondError(exchange, 409, "이관 문서가 아니거나 키가 다릅니다");
+                return true;
+            }
+            if (page.trashed) {
+                respond(exchange, 200, "{\"pageId\":" + page.id + ",\"outcome\":\"ALREADY_TRASHED\",\"trashedIds\":[],\"promotedIds\":[]}");
+                return true;
+            }
+            page.trashed = true;
+            List<String> promoted = new ArrayList<>();
+            for (FakePage child : pages.values()) {
+                if (page.id == (child.parentId == null ? -1 : child.parentId)) {
+                    child.parentId = page.parentId;
+                    promoted.add(String.valueOf(child.id));
+                }
+            }
+            respond(exchange, 200, "{\"pageId\":" + page.id + ",\"outcome\":\"TRASHED\",\"trashedIds\":[" + page.id
+                    + "],\"promotedIds\":[" + String.join(",", promoted) + "]}");
+            return true;
+        }
+        if (segments.length == 1 && segments[0].equals("spaces") && method.equals("POST")) {
+            JsonNode body = readJson(exchange);
+            String key = body.path("key").asText();
+            Long existing = spaceKeys.get(key);
+            if (existing != null) {
+                respond(exchange, 200, "{\"spaceId\":" + existing + ",\"key\":" + quote(key) + ",\"name\":"
+                        + quote(spaces.get(existing).name()) + ",\"outcome\":\"EXISTING\",\"adminGranted\":false}");
+                return true;
+            }
+            long id = putSpace(body.path("name").asText(key));
+            spaceKeys.put(key, id);
+            respond(exchange, 201, "{\"spaceId\":" + id + ",\"key\":" + quote(key) + ",\"name\":"
+                    + quote(body.path("name").asText(key)) + ",\"outcome\":\"CREATED\",\"adminGranted\":true}");
+            return true;
+        }
+        if (segments.length == 3 && segments[0].equals("spaces")) {
+            long spaceId = Long.parseLong(segments[1]);
+            if (!spaces.containsKey(spaceId)) {
+                respondError(exchange, 404, "스페이스를 찾을 수 없습니다");
+                return true;
+            }
+            List<FakePage> live = pages.values().stream().filter(p -> p.spaceId == spaceId && !p.trashed).toList();
+            switch (segments[2]) {
+                case "stats" -> {
+                    long attachments = live.stream().mapToLong(p -> p.attachments.size()).sum();
+                    long bytes = live.stream().flatMap(p -> p.attachments.stream()).mapToLong(a -> a.size).sum();
+                    long commentCount = comments.values().stream()
+                            .filter(c -> live.stream().anyMatch(p -> p.id == c.pageId())).count();
+                    long revisions = live.stream().mapToLong(p -> p.revisions.size()).sum();
+                    respond(exchange, 200, "{\"spaceId\":" + spaceId + ",\"pageCount\":" + live.size()
+                            + ",\"importedPageCount\":" + live.stream().filter(p -> p.importKey != null).count()
+                            + ",\"attachmentCount\":" + attachments + ",\"attachmentBytes\":" + bytes
+                            + ",\"commentCount\":" + commentCount + ",\"revisionCount\":" + revisions
+                            + ",\"openUploadSessions\":0}");
+                    return true;
+                }
+                case "reindex" -> {
+                    reindexRequests.add(spaceId);
+                    respond(exchange, 202, "{\"spaceId\":" + spaceId + ",\"pageCount\":" + live.size()
+                            + ",\"attachmentCount\":0,\"status\":\"QUEUED\"}");
+                    return true;
+                }
+                case "imported-pages" -> {
+                    long after = Long.parseLong(queryParam(exchange, "after").isBlank() ? "0" : queryParam(exchange, "after"));
+                    int limit = Integer.parseInt(queryParam(exchange, "limit").isBlank() ? "500" : queryParam(exchange, "limit"));
+                    List<FakePage> rows = live.stream().filter(p -> p.importKey != null && p.id > after)
+                            .sorted(Comparator.comparingLong(p -> p.id)).limit(limit).toList();
+                    List<String> out = new ArrayList<>();
+                    for (FakePage p : rows) {
+                        out.add("{\"pageId\":" + p.id + ",\"importKey\":" + quote(p.importKey) + ",\"parentId\":"
+                                + p.parentId + ",\"title\":" + quote(p.title) + ",\"type\":" + quote(p.type)
+                                + ",\"version\":" + p.version + ",\"updatedAt\":" + quote(String.valueOf(p.updatedAt)) + "}");
+                    }
+                    Long next = rows.size() == limit ? rows.get(rows.size() - 1).id : null;
+                    respond(exchange, 200, "{\"pages\":[" + String.join(",", out) + "],\"nextAfter\":" + next + "}");
+                    return true;
+                }
+                case "imported-attachments" -> {
+                    long after = Long.parseLong(queryParam(exchange, "after").isBlank() ? "0" : queryParam(exchange, "after"));
+                    int limit = Integer.parseInt(queryParam(exchange, "limit").isBlank() ? "500" : queryParam(exchange, "limit"));
+                    Map<Long, String> keyById = new java.util.HashMap<>();
+                    attachmentOrigins.forEach((k, v) -> keyById.put(v, k));
+                    List<String[]> rows = new ArrayList<>();
+                    for (FakePage p : live) {
+                        for (FakeAttachment a : p.attachments) {
+                            if (keyById.containsKey(a.id) && a.id > after) {
+                                rows.add(new String[]{String.valueOf(a.id), String.valueOf(p.id), keyById.get(a.id),
+                                        a.filename, String.valueOf(a.size), a.checksum});
+                            }
+                        }
+                    }
+                    rows.sort(Comparator.comparingLong(r -> Long.parseLong(r[0])));
+                    List<String[]> window = rows.subList(0, Math.min(limit, rows.size()));
+                    List<String> out = new ArrayList<>();
+                    for (String[] r : window) {
+                        out.add("{\"attachmentId\":" + r[0] + ",\"pageId\":" + r[1] + ",\"importKey\":" + quote(r[2])
+                                + ",\"filename\":" + quote(r[3]) + ",\"sizeBytes\":" + r[4] + ",\"sha256\":" + quote(r[5]) + "}");
+                    }
+                    String next = window.size() == limit ? window.get(window.size() - 1)[0] : "null";
+                    respond(exchange, 200, "{\"attachments\":[" + String.join(",", out) + "],\"nextAfter\":" + next + "}");
+                    return true;
+                }
+                default -> {
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
     // -- 저장된 것들 -------------------------------------------------
 
     public record FakeSpace(long id, String name) {
@@ -1128,6 +1422,9 @@ public class FakeWikiImportServer {
         public final List<FakeAttachment> attachments = new ArrayList<>();
         public final List<FakePrincipal> viewRestrictions = new ArrayList<>();
         public final List<FakePrincipal> editRestrictions = new ArrayList<>();
+        public String importKey;
+        public boolean trashed;
+        public int historySlots;
 
         FakePage(long id, long spaceId, Long parentId, String type, String title, String content) {
             this.id = id;

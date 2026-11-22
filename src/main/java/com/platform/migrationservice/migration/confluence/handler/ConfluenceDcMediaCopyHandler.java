@@ -81,6 +81,7 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
     private final MigrationSourceRepository sources;
     private final MigrationObjectMappingRepository mappings;
     private final WikiImportApi wiki;
+    private final com.platform.migrationservice.wiki.WikiPageExistence existence;
     private final MigrationPayloadStore payloads;
     private final BlobTransferService transfer;
     private final BlobLedger blobs;
@@ -126,7 +127,7 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
                 .filter(mapping -> work.sourceChecksum().equals(mapping.getSourceChecksum()))
                 .map(MigrationObjectMapping::getTargetPageId)
                 .filter(java.util.Objects::nonNull)
-                .map(pageId -> wiki.getPage(work.requestedBy(), pageId).isPresent())
+                .map(pageId -> existence.exists(work.requestedBy(), pageId))
                 .orElse(false);
     }
 
