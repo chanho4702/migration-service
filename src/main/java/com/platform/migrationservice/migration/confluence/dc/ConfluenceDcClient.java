@@ -9,6 +9,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -190,14 +191,14 @@ public class ConfluenceDcClient {
     }
 
     /**
-     * 첨부 본체. 주소는 원본 응답의 `_links.download`가 아니라 고정 패턴으로 조합한다 —
+     * 첨부 본체 스트림(W2). 주소는 원본 응답의 `_links.download`가 아니라 고정 패턴으로 조합한다 —
      * 남의 서버가 알려준 주소를 그대로 따라가면 baseUrl 검증이 무의미해진다(SSRF).
      *
-     * 바이트를 통째로 메모리에 담는다. 상한(maxAttachmentBytes)을 호출부가 미리 걸러 주는 것을
-     * 전제로 하고, 여기서도 Content-Length가 상한을 넘으면 받기 전에 끊는다.
+     * <p>바이트를 메모리에 담지 않는다. 호출자가 스트림을 닫는다. 응답 헤더가 오기까지만 읽기 타임아웃을 걸고,
+     * 본문은 크기와 무관하게 흘린다(수 GB 첨부).
      */
-    public byte[] downloadAttachment(ConfluenceDcCredentials credentials, String pageId,
-                                     String filename, int version) {
+    public InputStream openAttachment(ConfluenceDcCredentials credentials, String pageId, String filename,
+                                      int version) {
         String path = "/download/attachments/" + encode(pageId) + "/" + encode(filename)
                 + "?version=" + version + "&api=v2";
         HttpRequest request = HttpRequest.newBuilder()
@@ -206,13 +207,8 @@ public class ConfluenceDcClient {
                 .header("Authorization", "Bearer " + credentials.token())
                 .GET()
                 .build();
-        HttpResponse<byte[]> response = send(credentials, request, HttpResponse.BodyHandlers.ofByteArray());
-        byte[] body = response.body();
-        if (body.length > properties.maxAttachmentBytes()) {
-            // 목록이 알려준 크기가 거짓이었다. 받아 놓고 버리지만, 저장소에는 넣지 않는다.
-            throw MigrationStageException.permanent(ConfluenceDcCodes.ATTACHMENT_TOO_LARGE);
-        }
-        return body;
+        HttpResponse<InputStream> response = send(credentials, request, HttpResponse.BodyHandlers.ofInputStream());
+        return response.body();
     }
 
     private ConfluenceContentPage toPage(JsonNode response, int limit) {
@@ -281,6 +277,13 @@ public class ConfluenceDcClient {
             throw MigrationStageException.retryable(ConfluenceDcCodes.UNAVAILABLE);
         }
         int status = response.statusCode();
+        if (status >= 300 && response.body() instanceof InputStream stream) {
+            try {
+                stream.close();
+            } catch (IOException ignored) {
+                // 오류 응답 본문은 버린다
+            }
+        }
         if ((status == 429 || status == 503) && limiter != null) {
             java.time.Duration retryAfter = RetryAfter.parse(response.headers().firstValue("Retry-After"),
                     java.time.Instant.now());

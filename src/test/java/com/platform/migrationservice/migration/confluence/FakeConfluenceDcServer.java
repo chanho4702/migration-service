@@ -209,6 +209,15 @@ public class FakeConfluenceDcServer {
         return new FakeAttachment(filename, "application/pdf", PDF, 1, PDF.length);
     }
 
+    /** 생성형 대용량 첨부(W2) — 바이트를 들고 있지 않고 내려받을 때 시드 결정적 스트림으로 흘린다. */
+    public static FakeAttachment generated(String filename, long size) {
+        return new FakeAttachment(filename, "application/octet-stream", null, 1, size);
+    }
+
+    public static long generatedSeed(String filename) {
+        return filename.hashCode() * 31L + 7;
+    }
+
     /** 실제 바이트는 작지만 목록에는 거대하다고 알리는 첨부 — 크기 상한 경로를 태운다. */
     public static FakeAttachment oversized(String filename, long declaredSize) {
         return new FakeAttachment(filename, "application/octet-stream",
@@ -318,6 +327,15 @@ public class FakeConfluenceDcServer {
         for (FakeAttachment file : row.attachments()) {
             if (file.filename().equals(filename)) {
                 exchange.getResponseHeaders().add("Content-Type", file.mediaType());
+                if (file.bytes() == null) {
+                    // 생성형 대용량 첨부 — 메모리에 두지 않고 시드 결정적 스트림으로 흘린다.
+                    exchange.sendResponseHeaders(200, file.declaredSize());
+                    try (OutputStream output = exchange.getResponseBody()) {
+                        new com.platform.migrationservice.fixture.synthetic.SyntheticBytes(
+                                generatedSeed(file.filename()), file.declaredSize()).writeTo(output);
+                    }
+                    return;
+                }
                 exchange.sendResponseHeaders(200, file.bytes().length);
                 try (OutputStream output = exchange.getResponseBody()) {
                     output.write(file.bytes());

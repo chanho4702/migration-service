@@ -72,6 +72,8 @@ platform:
       request-timeout: ${WIKI_IMPORT_REQUEST_TIMEOUT:PT60S}
     # 첨부 바이트를 위키로 올리기 전에 잠시 두는 자리 + 단계 산출물(payloads/, gzip). 컨테이너에서는 볼륨을 붙인다.
     staging-dir: ${MIGRATION_STAGING_DIR:./data/migration-staging}
+    # 이관 첨부 상한(바이트, 기본 50GiB — 위키 WIKI_IMPORT_MAX_ATTACHMENT_BYTES와 같은 값). 스트림 전송이라 힙과 무관.
+    max-attachment-bytes: ${MIGRATION_MAX_ATTACHMENT_BYTES:53687091200}
     # 엔진이 스테이징에 쓰는 바이트 상한(기본 50GB). 넘거나 디스크 90%면 바이트 전송 claim을 멈춘다(S-32~S-34).
     staging-max-bytes: ${MIGRATION_STAGING_MAX_BYTES:53687091200}
     # 아카이브 원본 마운트 루트(읽기 전용). 사용자는 이 아래 상대경로로만 원본을 고른다.
@@ -83,7 +85,7 @@ platform:
     issue-sample-limit: ${MIGRATION_ISSUE_SAMPLE_LIMIT:1000}
     dc:
       page-size: ${MIGRATION_DC_PAGE_SIZE:100}
-      max-attachment-bytes: ${MIGRATION_MAX_ATTACHMENT_BYTES:104857600}
+      max-attachment-bytes: ${MIGRATION_MAX_ATTACHMENT_BYTES:53687091200}
       history-versions: ${MIGRATION_HISTORY_VERSIONS:10}
       max-history-version-bytes: ${MIGRATION_MAX_HISTORY_VERSION_BYTES:2097152}
       # 원본 DC 예산(초당 요청, 노드 전체 합). 잡 옵션 sourceRateLimit으로 원본별로 바꾼다(상한 200).

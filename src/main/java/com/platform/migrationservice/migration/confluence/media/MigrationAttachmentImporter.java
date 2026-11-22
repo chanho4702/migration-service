@@ -1,5 +1,12 @@
 package com.platform.migrationservice.migration.confluence.media;
 
+import com.platform.migrationservice.migration.blob.BlobLedger;
+import com.platform.migrationservice.migration.blob.BlobTransferService;
+import com.platform.migrationservice.migration.blob.FileBlobSource;
+import com.platform.migrationservice.migration.worker.MigrationStageWork;
+import java.nio.file.Files;
+import java.time.Instant;
+
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.migrationservice.migration.MigrationPayloadStore;
@@ -43,6 +50,8 @@ public class MigrationAttachmentImporter {
 
     private final MigrationPayloadStore payloads;
     private final MigrationMediaStaging staging;
+    private final BlobTransferService transfer;
+    private final BlobLedger blobs;
     private final WikiImportApi wiki;
     private final ObjectMapper objectMapper;
 
@@ -53,38 +62,84 @@ public class MigrationAttachmentImporter {
      * 예외는 위키에 닿지 못한 경우다. 그때는 다음 파일도 어차피 실패하고, 삼키면 첨부가 빠진
      * 문서가 "성공"으로 남는다 — 단계 실패로 올려 재시도에 맡긴다.
      */
-    public Registered register(long itemId, long pageId, long actorId) {
-        MigrationMediaManifest manifest = readManifest(itemId);
+    public Registered register(MigrationStageWork work, long pageId, long actorId) {
+        MigrationMediaManifest manifest = readManifest(work.itemId());
         Map<String, Registered.Entry> byFilename = new LinkedHashMap<>();
         List<MigrationStageIssue> issues = new ArrayList<>();
         for (MigrationMediaManifest.Entry entry : manifest.files()) {
-            Optional<Path> staged = staging.locate(entry.checksum());
-            if (staged.isEmpty()) {
-                // MEDIA_COPY와 이 단계 사이에 받아 둔 파일이 사라졌다(볼륨 초기화·수동 삭제).
-                // 파일 하나 때문에 문서를 데드레터로 보내지 않고 보고서에 남긴다 — 다시 이관하면
-                // MEDIA_COPY가 없어진 것을 알아채고 원본에서 새로 받는다.
-                log.warn("스테이징 파일이 없다 — 첨부를 건너뛴다: page={} file={}", pageId, entry.filename());
+            if (entry.blobId() == null) {
+                legacyUpload(entry, pageId, actorId, byFilename, issues);
+                continue;
+            }
+            Path spool = transfer.spoolPath(work.jobId(), entry.blobId());
+            BlobLedger.BlobRow row = blobs.find(work.jobId(), entry.blobId()).orElse(null);
+            boolean done = row != null && row.completed();
+            if (!done && !Files.exists(spool)) {
+                // MEDIA_COPY와 이 단계 사이에 스풀이 사라졌다(볼륨 초기화). 파일 하나 때문에 문서를 데드레터로
+                // 보내지 않고 보고서에 남긴다 — 다시 이관하면 MEDIA_COPY가 원본에서 새로 받는다.
+                log.warn("스풀 파일이 없다 — 첨부를 건너뛴다: page={} file={}", pageId, entry.filename());
+                blobs.deadLetter(work.jobId(), entry.blobId(), BlobTransferService.SOURCE_GONE, Instant.now());
                 issues.add(MigrationStageIssue.warning(ConfluenceDcIssues.ATTACHMENT_NOT_COPIED,
                         "attachment:" + entry.filename()));
                 continue;
             }
             try {
-                WikiImportApi.UploadedAttachment uploaded = wiki.uploadAttachment(actorId, pageId,
-                        staged.get(), entry.filename(), entry.contentType(), entry.checksum(),
-                        entry.sourceVersion());
+                BlobTransferService.Staged staged = new BlobTransferService.Staged(entry.size(), entry.checksum(),
+                        entry.contentType(), done ? null : spool);
+                BlobTransferService.Uploaded uploaded = transfer.upload(work.jobId(), entry.blobId(), actorId, pageId,
+                        importKey(work, entry), entry.filename(), staged, new FileBlobSource(spool), false);
                 byFilename.put(entry.filename(), new Registered.Entry(uploaded.attachmentId(),
                         uploaded.inlineUrl(), uploaded.downloadUrl(), entry.contentType()));
             } catch (MigrationStageException exception) {
-                if (WikiImportCodes.UNAVAILABLE.equals(exception.getCode())) {
+                if (exception.isRetryable() && !BlobTransferService.SIZE_MISMATCH.equals(exception.getCode())) {
+                    // 위키에 닿지 못했다·속도 제한·전송 손상 — 문서째 재시도에 맡긴다(끝난 첨부는 원장이 기억한다).
                     throw exception;
                 }
-                log.warn("첨부 등록 실패 — 본문 참조는 그대로 둔다: page={} file={}",
-                        pageId, entry.filename(), exception);
+                log.warn("첨부 등록 실패 — 본문 참조는 그대로 둔다: page={} file={} code={}",
+                        pageId, entry.filename(), exception.getCode());
+                blobs.deadLetter(work.jobId(), entry.blobId(), exception.getCode(), Instant.now());
                 issues.add(MigrationStageIssue.warning(ConfluenceDcIssues.ATTACHMENT_NOT_COPIED,
                         "attachment:" + entry.filename()));
             }
         }
         return new Registered(byFilename, issues);
+    }
+
+    /**
+     * 첨부 멱등 키(E-2.12-7) — 공급자·원본 인스턴스·blob 키. 위키 상한 200자를 넘으면 앞부분 + sha256으로 줄인다.
+     */
+    public static String importKey(MigrationStageWork work, MigrationMediaManifest.Entry entry) {
+        String raw = work.provider().name().toLowerCase(java.util.Locale.ROOT) + ":" + work.sourceInstanceId()
+                + ":att:" + work.externalObjectId() + ":" + entry.filename() + "@" + entry.sourceVersion();
+        if (raw.length() <= 200) {
+            return raw;
+        }
+        return raw.substring(0, 120) + "~" + com.platform.migrationservice.migration.model.MigrationPayload.sha256(raw);
+    }
+
+    /** W2 이전 MEDIA_MANIFEST(sha 이름 스테이징 파일) — multipart 경로로 올린다. */
+    private void legacyUpload(MigrationMediaManifest.Entry entry, long pageId, long actorId,
+                              Map<String, Registered.Entry> byFilename, List<MigrationStageIssue> issues) {
+        Optional<Path> staged = staging.locate(entry.checksum());
+        if (staged.isEmpty()) {
+            log.warn("스테이징 파일이 없다 — 첨부를 건너뛴다: page={} file={}", pageId, entry.filename());
+            issues.add(MigrationStageIssue.warning(ConfluenceDcIssues.ATTACHMENT_NOT_COPIED,
+                    "attachment:" + entry.filename()));
+            return;
+        }
+        try {
+            WikiImportApi.UploadedAttachment uploaded = wiki.uploadAttachment(actorId, pageId,
+                    staged.get(), entry.filename(), entry.contentType(), entry.checksum(),
+                    entry.sourceVersion());
+            byFilename.put(entry.filename(), new Registered.Entry(uploaded.attachmentId(),
+                    uploaded.inlineUrl(), uploaded.downloadUrl(), entry.contentType()));
+        } catch (MigrationStageException exception) {
+            if (WikiImportCodes.UNAVAILABLE.equals(exception.getCode())) {
+                throw exception;
+            }
+            issues.add(MigrationStageIssue.warning(ConfluenceDcIssues.ATTACHMENT_NOT_COPIED,
+                    "attachment:" + entry.filename()));
+        }
     }
 
     /**

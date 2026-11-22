@@ -17,6 +17,7 @@ import com.platform.migrationservice.migration.source.SourceFingerprint;
 import com.platform.migrationservice.migration.staging.StagingVolume;
 import com.platform.migrationservice.migration.worker.MigrationStageException;
 import com.platform.migrationservice.wiki.WikiImportApi;
+import com.platform.migrationservice.wiki.WikiUploadClient;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
@@ -48,6 +49,8 @@ public class MigrationSourceService {
     private final MigrationSecretCipher secrets;
     private final WikiImportApi wiki;
     private final ConfluenceDcClient dcClient;
+    private final com.platform.migrationservice.wiki.WikiUploadClient uploads;
+    private final com.platform.migrationservice.migration.blob.BlobTransferService transfer;
 
     public MigrationPreflightResponse preflight(long userId, MigrationPreflightRequest req) {
         jobs.requireGlobalAdminAccess(userId);
@@ -93,6 +96,19 @@ public class MigrationSourceService {
                             "옮길 지난 버전 수(%d)가 위키 리비전 보관 개수(%d)보다 많습니다 — 옮기자마자 정리됩니다"
                                     .formatted(req.historyVersions(), storage.revisionKeepCount())));
                 }
+            }
+            WikiUploadClient.Info upload = uploads.info(userId);
+            if (!upload.legacy() && upload.presignOrigin() != null && upload.uploadModes().contains("presigned")) {
+                if (transfer.presignReachable(upload)) {
+                    checks.add(new Check("WIKI_PRESIGN_OK", Level.OK, "대용량 첨부는 저장소로 직접 보냅니다(presigned)"));
+                } else {
+                    checks.add(new Check("WIKI_PRESIGN_UNREACHABLE", Level.WARN,
+                            "이관 엔진이 위키 저장소(" + upload.presignOrigin()
+                                    + ")에 닿지 않습니다 — 대용량 첨부는 위키 중계(proxy)로 보내 느려질 수 있습니다"));
+                }
+            } else if (upload.legacy()) {
+                checks.add(new Check("WIKI_UPLOAD_API_UNSUPPORTED", Level.BLOCK,
+                        "위키가 이관 업로드 API를 지원하지 않습니다 — 위키를 최신으로 올리세요"));
             }
         } catch (MigrationStageException e) {
             checks.add(new Check("WIKI_UNAVAILABLE", Level.BLOCK, "위키에 연결할 수 없습니다"));

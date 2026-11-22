@@ -146,6 +146,8 @@ public class MigrationWorkerService {
         if (next == MigrationStage.DONE) {
             long pageId = targetPage.get();
             upsertObjectMapping(work, pageId < 0 ? null : pageId);
+            // 문서가 끝났는데 남은 첨부 행은 이 문서가 더는 보내지 않는다 — 닫아야 잡이 마감된다.
+            closeBlobs(work.jobId(), work.itemId(), "SKIPPED", "PAGE_DONE_WITHOUT_TRANSFER", now);
             afterCommit(() -> payloads.purgeOnDone(work.jobId(), work.itemId()));
         }
         return true;
@@ -185,6 +187,7 @@ public class MigrationWorkerService {
         }
         issues.record(work.jobId(), work.itemId(), MigrationIssueSeverity.ERROR, failure.getCode(),
                 work.externalObjectId());
+        closeBlobs(work.jobId(), work.itemId(), "DEAD_LETTER", "PAGE_DEAD_LETTER", now);
         metrics.stageOutcome(work.provider(), work.stage(), "dead_letter");
     }
 
@@ -214,6 +217,7 @@ public class MigrationWorkerService {
         MigrationLedger.ReclaimResult result = ledger.reclaimExpired(now, properties.batchSize(),
                 properties.maxAttempts(), properties.retryBackoff(), properties.retryBackoffMax(), LEASE_EXPIRED);
         for (MigrationLedger.LeaseKey dead : result.deadLettered()) {
+            closeBlobs(dead.jobId(), dead.id(), "DEAD_LETTER", "PAGE_DEAD_LETTER", now);
             issues.record(dead.jobId(), dead.id(), MigrationIssueSeverity.ERROR, LEASE_EXPIRED,
                     ledger.externalObjectId(dead.jobId(), dead.id()));
         }
@@ -245,8 +249,9 @@ public class MigrationWorkerService {
         if (snapshot.active() > 0) {
             return Optional.empty();
         }
-        long dead = snapshot.count("PAGE", MigrationItemStatus.DEAD_LETTER)
-                + snapshot.count("BLOB", MigrationItemStatus.DEAD_LETTER);
+        // 첨부 하나의 실패(상한 초과·원본 없음)는 문서 경고로 이미 남는다 — 잡 결말은 문서 데드레터로만 가른다.
+        // (승인된 손실 = COMPLETED_WITH_WARNINGS 판정은 W5.)
+        long dead = snapshot.count("PAGE", MigrationItemStatus.DEAD_LETTER);
         if (dead > 0) {
             job.fail(now);
         } else {
@@ -318,6 +323,24 @@ public class MigrationWorkerService {
             return DEFER_MIN;
         }
         return waited.compareTo(DEFER_MAX) > 0 ? DEFER_MAX : waited;
+    }
+
+    /** 문서 항목의 남은 첨부 행을 닫는다(SKIPPED 또는 DEAD_LETTER). */
+    private void closeBlobs(long jobId, long itemId, String status, String reason, Instant now) {
+        if ("SKIPPED".equals(status)) {
+            jdbc.update("""
+                    UPDATE migration_blob SET status = 'SKIPPED', skip_reason = ?, claimed_by = NULL, claim_token = NULL,
+                           lease_expires_at = NULL, updated_at = now(), lock_version = lock_version + 1
+                     WHERE job_id = ? AND item_id = ? AND status IN ('PENDING', 'RETRY_WAIT', 'DEFERRED', 'RUNNING')
+                    """, reason, jobId, itemId);
+            return;
+        }
+        jdbc.update("""
+                UPDATE migration_blob SET status = 'DEAD_LETTER', last_error_code = ?, dead_lettered_at = ?,
+                       claimed_by = NULL, claim_token = NULL, lease_expires_at = NULL, updated_at = now(),
+                       lock_version = lock_version + 1
+                 WHERE job_id = ? AND item_id = ? AND status IN ('PENDING', 'RETRY_WAIT', 'DEFERRED', 'RUNNING')
+                """, reason, java.sql.Timestamp.from(now), jobId, itemId);
     }
 
     private static void afterCommit(Runnable task) {

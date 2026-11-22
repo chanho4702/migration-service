@@ -178,7 +178,7 @@ public class ConfluenceDcResolveHandler implements MigrationStageHandler {
         List<MigrationStageIssue> issues = new ArrayList<>();
         long actorId = work.requestedBy();
         MigrationAttachmentImporter.Registered registered =
-                attachmentImporter.register(work.itemId(), pageId, actorId);
+                attachmentImporter.register(work, pageId, actorId);
         issues.addAll(registered.issues());
 
         MigrationAttachmentImporter.Rewritten rewritten =

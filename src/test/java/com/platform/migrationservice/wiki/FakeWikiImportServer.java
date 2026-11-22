@@ -65,6 +65,7 @@ public class FakeWikiImportServer {
             throw new IllegalStateException("가짜 위키 서버를 열지 못했다", exception);
         }
         server.createContext(PREFIX, this::dispatch);
+        server.createContext("/__storage", this::storage);
         server.setExecutor(null);
         server.start();
     }
@@ -86,6 +87,18 @@ public class FakeWikiImportServer {
         lastActorId = null;
         failNextStatus = 0;
         failNextPath = "";
+        sessions.clear();
+        attachmentOrigins.clear();
+        partLog.clear();
+        rawUploads.set(0);
+        uploadMode = "proxy";
+        presignUnreachable = false;
+        rawMaxBytes = 16L * 1024 * 1024;
+        partSizeBytes = 5L * 1024 * 1024;
+        goneAtPart = 0;
+        failAtPart = 0;
+        verifyAsync = false;
+        legacyStorageInfo = false;
     }
 
     /** 다음 요청 한 건만 이 상태로 거절한다(예: 503 — 위키가 잠깐 죽은 상황). */
@@ -207,6 +220,9 @@ public class FakeWikiImportServer {
     }
 
     private void route(HttpExchange exchange, String method, String[] segments) throws IOException {
+        if (routeUploads(exchange, method, segments)) {
+            return;
+        }
         if (segments.length == 1 && segments[0].equals("pages") && method.equals("POST")) {
             createPage(exchange);
             return;
@@ -615,6 +631,477 @@ public class FakeWikiImportServer {
     /** 오류 계약은 위키와 같다 — `{"error": 메시지}`. */
     private void respondError(HttpExchange exchange, int status, String message) throws IOException {
         respond(exchange, status, "{\"error\":" + quote(message) + "}");
+    }
+
+
+    // -- W2 업로드 계약(E-2.1~E-2.3) ------------------------------------------------
+
+    /** proxy | presigned — 세션을 어떤 모드로 열지. presigned면 파트 대상이 가짜 저장소 절대 URL이다. */
+    public volatile String uploadMode = "proxy";
+    /** presigned URL이 가리키는 저장소가 닿지 않는 주소인가(엔진이 proxy로 강등하는지 본다). */
+    public volatile boolean presignUnreachable;
+    public volatile long rawMaxBytes = 16L * 1024 * 1024;
+    public volatile long partSizeBytes = 5L * 1024 * 1024;
+    /** 이 번호의 파트를 받는 순간 저장소가 업로드를 지운 것처럼(UPLOAD_GONE) 만든다(한 번). */
+    public volatile int goneAtPart;
+    /** 이 번호의 파트에 503을 한 번 준다(전송 중단 흉내). */
+    public volatile int failAtPart;
+    /** complete에 202 VERIFYING을 주고 다음 조회에서 COMPLETED로. */
+    public volatile boolean verifyAsync;
+    /** storage-info를 404로(옛 위키). */
+    public volatile boolean legacyStorageInfo;
+
+    private final Map<String, FakeSession> sessions = new LinkedHashMap<>();
+    private final Map<String, Long> attachmentOrigins = new LinkedHashMap<>();
+    /** 받은 파트 기록: "uploadId#n". 재개가 받은 파트를 다시 보내지 않는지 본다. */
+    public final List<String> partLog = java.util.Collections.synchronizedList(new ArrayList<>());
+    public final java.util.concurrent.atomic.AtomicInteger rawUploads = new java.util.concurrent.atomic.AtomicInteger();
+
+    public int sessionsCreated() {
+        return sessions.size();
+    }
+
+    public List<FakeSession> sessions() {
+        return List.copyOf(sessions.values());
+    }
+
+    public static final class FakeSession {
+        public final String id;
+        final String importKey;
+        final long pageId;
+        final String filename;
+        final String contentType;
+        final long size;
+        final String sha;
+        final long partSize;
+        final int partCount;
+        public final String mode;
+        public String status = "OPEN";
+        public String failure;
+        final Map<Integer, String[]> parts = new LinkedHashMap<>(); // n → {size, sha, etag}
+        java.security.MessageDigest running;
+        int nextSequential = 1;
+        boolean digestValid = true;
+        Long attachmentId;
+        String attachmentOutcome;
+        boolean verifying;
+
+        FakeSession(String id, String importKey, long pageId, String filename, String contentType, long size,
+                    String sha, long partSize, String mode) {
+            this.id = id;
+            this.importKey = importKey;
+            this.pageId = pageId;
+            this.filename = filename;
+            this.contentType = contentType;
+            this.size = size;
+            this.sha = sha;
+            this.partSize = partSize;
+            this.partCount = (int) ((size + partSize - 1) / partSize);
+            this.mode = mode;
+            this.running = sha256();
+        }
+    }
+
+    private boolean routeUploads(HttpExchange exchange, String method, String[] segments) throws IOException {
+        if (segments.length == 1 && segments[0].equals("storage-info") && method.equals("GET")) {
+            if (legacyStorageInfo) {
+                respondError(exchange, 404, "없는 경로입니다");
+                return true;
+            }
+            boolean presigned = "presigned".equals(uploadMode);
+            respond(exchange, 200, "{\"writeBackend\":" + quote(presigned ? "S3" : "LOCAL")
+                    + ",\"emulator\":false,\"multipart\":true,\"uploadModes\":"
+                    + (presigned ? "[\"presigned\",\"proxy\"]" : "[\"proxy\"]")
+                    + ",\"defaultUploadMode\":" + quote(uploadMode)
+                    + ",\"uploadModeReason\":\"test\",\"uploadModeCheckedAt\":\"2026-11-23T00:00:00Z\""
+                    + ",\"presignOrigin\":" + (presigned ? quote(presignOrigin()) : "null")
+                    + ",\"presignTtlSeconds\":900,\"maxAttachmentBytes\":53687091200"
+                    + ",\"rawMaxBytes\":" + rawMaxBytes + ",\"partSizeBytes\":" + partSizeBytes
+                    + ",\"minPartSizeBytes\":5242880,\"maxPartSizeBytes\":536870912,\"maxParts\":10000"
+                    + ",\"sessionTtlSeconds\":259200,\"importConcurrency\":16,\"revisionKeepCount\":100"
+                    + ",\"usableBytes\":null}");
+            return true;
+        }
+        if (segments.length == 4 && segments[0].equals("pages") && segments[2].equals("attachments")
+                && segments[3].equals("raw") && method.equals("PUT")) {
+            uploadRaw(exchange, Long.parseLong(segments[1]));
+            return true;
+        }
+        if (segments.length >= 1 && segments[0].equals("uploads")) {
+            if (segments.length == 1 && method.equals("POST")) {
+                beginUpload(exchange);
+                return true;
+            }
+            FakeSession session = segments.length >= 2 ? sessions.get(segments[1]) : null;
+            if (session == null) {
+                respondError(exchange, 404, "업로드 세션을 찾을 수 없습니다");
+                return true;
+            }
+            if (segments.length == 2 && method.equals("GET")) {
+                if (session.verifying) {
+                    session.verifying = false;
+                    session.status = "COMPLETED";
+                }
+                respond(exchange, 200, sessionJson(session));
+                return true;
+            }
+            if (segments.length == 3 && segments[2].equals("parts") && method.equals("GET")) {
+                if (!"OPEN".equals(session.status)) {
+                    respondError(exchange, 409, "열린 세션이 아닙니다");
+                    return true;
+                }
+                List<Integer> numbers = new ArrayList<>();
+                for (String n : queryParam(exchange, "numbers").split(",")) {
+                    if (!n.isBlank()) {
+                        numbers.add(Integer.parseInt(n.trim()));
+                    }
+                }
+                boolean proxy = "proxy".equals(queryParam(exchange, "mode"));
+                respond(exchange, 200, "{\"uploadId\":" + quote(session.id) + ",\"targets\":"
+                        + targetsJson(session, numbers, proxy) + "}");
+                return true;
+            }
+            if (segments.length == 4 && segments[2].equals("parts") && method.equals("PUT")) {
+                receivePart(exchange, session, Integer.parseInt(segments[3]), true);
+                return true;
+            }
+            if (segments.length == 3 && segments[2].equals("complete") && method.equals("POST")) {
+                completeUpload(exchange, session);
+                return true;
+            }
+            if (segments.length == 2 && method.equals("DELETE")) {
+                session.status = "ABORTED";
+                respond(exchange, 204, "");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private String presignOrigin() {
+        return presignUnreachable ? "http://127.0.0.1:1" : baseUrl();
+    }
+
+    /** 가짜 저장소 — presigned 파트 PUT. 위키 비밀이 붙어 오면 거절한다(저장소에 흘리면 안 된다). */
+    private void storage(HttpExchange exchange) throws IOException {
+        try {
+            if (exchange.getRequestHeaders().getFirst("X-Internal-Token") != null) {
+                respond(exchange, 400, "");
+                return;
+            }
+            String[] segments = Arrays.stream(exchange.getRequestURI().getPath().split("/"))
+                    .filter(s -> !s.isBlank()).toArray(String[]::new);
+            FakeSession session = segments.length == 3 ? sessions.get(segments[1]) : null;
+            if (session == null || !"OPEN".equals(session.status)) {
+                respond(exchange, 404, "<Error><Code>NoSuchUpload</Code></Error>");
+                return;
+            }
+            receivePart(exchange, session, Integer.parseInt(segments[2]), false);
+        } catch (RuntimeException e) {
+            respondError(exchange, 500, String.valueOf(e.getMessage()));
+        } finally {
+            exchange.close();
+        }
+    }
+
+    private void uploadRaw(HttpExchange exchange, long pageId) throws IOException {
+        FakePage page = pages.get(pageId);
+        if (page == null) {
+            respondError(exchange, 404, "문서를 찾을 수 없습니다: " + pageId);
+            return;
+        }
+        long declared = Long.parseLong(exchange.getRequestHeaders().getFirst("Content-Length"));
+        if (declared > rawMaxBytes) {
+            respondError(exchange, 413, "raw 상한을 넘습니다");
+            return;
+        }
+        String expected = exchange.getRequestHeaders().getFirst("X-Content-Sha256");
+        String filename = decodeFilename(exchange.getRequestHeaders().getFirst("X-Filename"));
+        String importKey = exchange.getRequestHeaders().getFirst("X-Import-Key");
+        java.security.MessageDigest digest = sha256();
+        long size = drain(exchange.getRequestBody(), digest, null);
+        String actual = java.util.HexFormat.of().formatHex(digest.digest());
+        rawUploads.incrementAndGet();
+        if (size != declared || !actual.equals(expected)) {
+            respondError(exchange, 422, "무결성 불일치");
+            return;
+        }
+        String[] outcome = new String[1];
+        FakeAttachment attachment = register(page, importKey, filename, null, size, actual, outcome);
+        respond(exchange, 200, attachmentJson(attachment, outcome[0]));
+    }
+
+    private void beginUpload(HttpExchange exchange) throws IOException {
+        String importKey = exchange.getRequestHeaders().getFirst("X-Import-Key");
+        JsonNode body = readJson(exchange);
+        long pageId = body.path("pageId").asLong();
+        FakePage page = pages.get(pageId);
+        if (page == null) {
+            respondError(exchange, 404, "문서를 찾을 수 없습니다: " + pageId);
+            return;
+        }
+        long size = body.path("sizeBytes").asLong();
+        String sha = body.path("sha256").asText();
+        String filename = body.path("filename").asText();
+        FakeAttachment existing = existingAttachment(page, importKey, filename);
+        if (existing != null && sha.equals(existing.checksum)) {
+            respond(exchange, 200, "{\"uploadId\":null,\"pageId\":" + pageId + ",\"filename\":" + quote(filename)
+                    + ",\"sizeBytes\":" + size + ",\"sha256\":" + quote(sha) + ",\"partSizeBytes\":0,\"partCount\":0"
+                    + ",\"mode\":\"proxy\",\"status\":\"COMPLETED\",\"receivedParts\":[],\"receivedBytes\":0"
+                    + ",\"expiresAt\":null,\"targets\":[],\"attachment\":" + attachmentJson(existing, "UNCHANGED")
+                    + ",\"failure\":null}");
+            return;
+        }
+        for (FakeSession open : sessions.values()) {
+            if (importKey != null && importKey.equals(open.importKey) && "OPEN".equals(open.status)) {
+                if (open.size == size && open.sha.equals(sha)) {
+                    respond(exchange, 200, sessionJson(open));
+                    return;
+                }
+                open.status = "ABORTED";
+            }
+        }
+        String requested = nullableText(body, "uploadMode");
+        String mode = "proxy".equals(requested) ? "proxy" : uploadMode;
+        FakeSession session = new FakeSession(java.util.UUID.randomUUID().toString(), importKey, pageId, filename,
+                nullableText(body, "contentType"), size, sha, partSizeBytes, mode);
+        sessions.put(session.id, session);
+        respond(exchange, 201, sessionJson(session));
+    }
+
+    private void receivePart(HttpExchange exchange, FakeSession session, int n, boolean proxy) throws IOException {
+        if (!"OPEN".equals(session.status)) {
+            respondError(exchange, 409, "열린 세션이 아닙니다");
+            return;
+        }
+        if (goneAtPart != 0 && n == goneAtPart) {
+            goneAtPart = 0;
+            session.status = "FAILED";
+            session.failure = "UPLOAD_GONE: 저장소가 미완료 업로드를 지웠습니다";
+            exchange.getRequestBody().readAllBytes();
+            respondError(exchange, 409, "업로드가 저장소에서 사라졌습니다(UPLOAD_GONE)");
+            return;
+        }
+        if (failAtPart != 0 && n == failAtPart) {
+            failAtPart = 0;
+            exchange.getRequestBody().readAllBytes();
+            respondError(exchange, 503, "잠시 응답할 수 없습니다");
+            return;
+        }
+        long expectedLength = Math.min(session.partSize, session.size - (long) (n - 1) * session.partSize);
+        java.security.MessageDigest partDigest = sha256();
+        boolean sequential = session.digestValid && n == session.nextSequential && !session.parts.containsKey(n);
+        long size = drain(exchange.getRequestBody(), partDigest, sequential ? session.running : null);
+        if (size != expectedLength) {
+            session.digestValid = false;
+            respondError(exchange, 400, "파트 길이가 다릅니다");
+            return;
+        }
+        String partSha = java.util.HexFormat.of().formatHex(partDigest.digest());
+        if (proxy) {
+            String header = exchange.getRequestHeaders().getFirst("X-Part-Sha256");
+            if (!partSha.equals(header)) {
+                session.digestValid = false;
+                respondError(exchange, 422, "파트 sha256이 다릅니다");
+                return;
+            }
+        }
+        if (sequential) {
+            session.nextSequential++;
+        } else {
+            session.digestValid = false;
+        }
+        String etag = "\"" + partSha.substring(0, 16) + "\"";
+        session.parts.put(n, new String[]{String.valueOf(size), partSha, etag});
+        partLog.add(session.id + "#" + n);
+        long received = session.parts.values().stream().mapToLong(p -> Long.parseLong(p[0])).sum();
+        if (proxy) {
+            respond(exchange, 200, "{\"uploadId\":" + quote(session.id) + ",\"partNumber\":" + n + ",\"sizeBytes\":"
+                    + size + ",\"sha256\":" + quote(partSha) + ",\"etag\":" + quote(etag) + ",\"receivedBytes\":"
+                    + received + "}");
+        } else {
+            exchange.getResponseHeaders().add("ETag", etag);
+            exchange.sendResponseHeaders(200, -1);
+        }
+    }
+
+    private void completeUpload(HttpExchange exchange, FakeSession session) throws IOException {
+        JsonNode body = readJson(exchange);
+        if ("COMPLETED".equals(session.status)) {
+            respond(exchange, 200, sessionJson(session));
+            return;
+        }
+        if (!"OPEN".equals(session.status)) {
+            respondError(exchange, 409, "열린 세션이 아닙니다");
+            return;
+        }
+        List<Integer> missing = new ArrayList<>();
+        for (int n = 1; n <= session.partCount; n++) {
+            if (!session.parts.containsKey(n)) {
+                missing.add(n);
+            }
+        }
+        if (!missing.isEmpty()) {
+            respondError(exchange, 409, "업로드되지 않은 파트가 있습니다: " + missing);
+            return;
+        }
+        for (JsonNode part : body.path("parts")) {
+            String[] stored = session.parts.get(part.path("partNumber").asInt());
+            String etag = nullableText(part, "etag");
+            String sha = nullableText(part, "sha256");
+            if (stored == null
+                    || ("presigned".equals(session.mode) && etag != null && !etag.equals(stored[2]))
+                    || ("proxy".equals(session.mode) && sha != null && !sha.equals(stored[1]))) {
+                respondError(exchange, 422, "파트 기록이 다릅니다");
+                return;
+            }
+        }
+        String total = session.digestValid && session.nextSequential == session.partCount + 1
+                ? java.util.HexFormat.of().formatHex(session.running.digest()) : session.sha; // 재읽기 검증 흉내
+        if (!total.equals(session.sha)) {
+            session.status = "FAILED";
+            session.failure = "전체 sha256 불일치";
+            respondError(exchange, 422, "전체 sha256이 다릅니다");
+            return;
+        }
+        FakePage page = pages.get(session.pageId);
+        String[] outcome = new String[1];
+        FakeAttachment attachment = register(page, session.importKey, session.filename, session.contentType,
+                session.size, session.sha, outcome);
+        session.attachmentId = attachment.id;
+        session.attachmentOutcome = outcome[0];
+        if (verifyAsync) {
+            session.status = "VERIFYING";
+            session.verifying = true;
+            respond(exchange, 202, sessionJson(session));
+            return;
+        }
+        session.status = "COMPLETED";
+        respond(exchange, 200, sessionJson(session));
+    }
+
+    private FakeAttachment existingAttachment(FakePage page, String importKey, String filename) {
+        Long byKey = importKey == null ? null : attachmentOrigins.get(importKey);
+        if (byKey != null) {
+            FakeAttachment found = page.attachments.stream().filter(a -> a.id == byKey).findFirst().orElse(null);
+            if (found != null) {
+                return found;
+            }
+        }
+        return page.attachments.stream().filter(a -> a.filename.equals(filename)).findFirst().orElse(null);
+    }
+
+    /** E-2.2 판정: 키가 가리키는 첨부 → 같은 파일명 → 새로. */
+    private FakeAttachment register(FakePage page, String importKey, String filename, String contentType, long size,
+                                    String sha, String[] outcome) {
+        FakeAttachment existing = existingAttachment(page, importKey, filename);
+        FakeAttachment attachment;
+        if (existing == null) {
+            attachment = new FakeAttachment(attachmentIds.incrementAndGet(), filename,
+                    contentType == null ? "application/octet-stream" : contentType, size, sha);
+            page.attachments.add(attachment);
+            outcome[0] = "CREATED";
+        } else if (sha.equals(existing.checksum)) {
+            attachment = existing;
+            outcome[0] = "UNCHANGED";
+        } else {
+            existing.version++;
+            existing.size = size;
+            existing.checksum = sha;
+            attachment = existing;
+            outcome[0] = "NEW_VERSION";
+        }
+        if (importKey != null) {
+            attachmentOrigins.put(importKey, attachment.id);
+        }
+        return attachment;
+    }
+
+    private String attachmentJson(FakeAttachment attachment, String outcome) {
+        return "{\"attachmentId\":" + attachment.id
+                + ",\"inlineUrl\":\"/api/wiki/attachments/" + attachment.id + "/inline\""
+                + ",\"downloadUrl\":\"/api/wiki/attachments/" + attachment.id + "\""
+                + ",\"outcome\":" + quote(outcome) + ",\"sizeBytes\":" + attachment.size
+                + ",\"sha256\":" + quote(attachment.checksum) + "}";
+    }
+
+    private String sessionJson(FakeSession s) {
+        StringBuilder received = new StringBuilder("[");
+        long bytes = 0;
+        for (Map.Entry<Integer, String[]> e : s.parts.entrySet()) {
+            received.append(received.length() > 1 ? "," : "").append(e.getKey());
+            bytes += Long.parseLong(e.getValue()[0]);
+        }
+        received.append("]");
+        List<Integer> pending = new ArrayList<>();
+        for (int n = 1; n <= s.partCount && pending.size() < 100; n++) {
+            if (!s.parts.containsKey(n)) {
+                pending.add(n);
+            }
+        }
+        String attachment = "null";
+        if ("COMPLETED".equals(s.status) && s.attachmentId != null) {
+            FakeAttachment a = pages.get(s.pageId).attachments.stream().filter(x -> x.id == s.attachmentId)
+                    .findFirst().orElseThrow();
+            attachment = attachmentJson(a, s.attachmentOutcome);
+        }
+        return "{\"uploadId\":" + quote(s.id) + ",\"pageId\":" + s.pageId + ",\"filename\":" + quote(s.filename)
+                + ",\"sizeBytes\":" + s.size + ",\"sha256\":" + quote(s.sha) + ",\"partSizeBytes\":" + s.partSize
+                + ",\"partCount\":" + s.partCount + ",\"mode\":" + quote(s.mode) + ",\"status\":" + quote(s.status)
+                + ",\"receivedParts\":" + received + ",\"receivedBytes\":" + bytes
+                + ",\"expiresAt\":\"2099-01-01T00:00:00Z\",\"targets\":"
+                + ("OPEN".equals(s.status) ? targetsJson(s, pending, false) : "[]")
+                + ",\"attachment\":" + attachment + ",\"failure\":" + quote(s.failure) + "}";
+    }
+
+    private String targetsJson(FakeSession s, List<Integer> numbers, boolean forceProxy) {
+        StringBuilder out = new StringBuilder("[");
+        for (Integer n : numbers) {
+            out.append(out.length() > 1 ? "," : "");
+            if ("presigned".equals(s.mode) && !forceProxy) {
+                out.append("{\"partNumber\":").append(n).append(",\"method\":\"PUT\",\"url\":")
+                        .append(quote(presignOrigin() + "/__storage/" + s.id + "/" + n))
+                        .append(",\"headers\":{},\"expiresAt\":\"2099-01-01T00:00:00Z\"}");
+            } else {
+                out.append("{\"partNumber\":").append(n).append(",\"method\":\"PUT\",\"url\":")
+                        .append(quote(PREFIX + "/uploads/" + s.id + "/parts/" + n))
+                        .append(",\"headers\":{\"Content-Type\":\"application/octet-stream\"},\"expiresAt\":null}");
+            }
+        }
+        return out.append("]").toString();
+    }
+
+    private static long drain(java.io.InputStream in, java.security.MessageDigest digest,
+                              java.security.MessageDigest second) throws IOException {
+        byte[] buffer = new byte[64 * 1024];
+        long total = 0;
+        int n;
+        while ((n = in.read(buffer)) > 0) {
+            digest.update(buffer, 0, n);
+            if (second != null) {
+                second.update(buffer, 0, n);
+            }
+            total += n;
+        }
+        return total;
+    }
+
+    private static String decodeFilename(String header) {
+        if (header == null) {
+            return "file";
+        }
+        if (header.startsWith("UTF-8''")) {
+            return URLDecoder.decode(header.substring(7), StandardCharsets.UTF_8);
+        }
+        return header;
+    }
+
+    private static java.security.MessageDigest sha256() {
+        try {
+            return java.security.MessageDigest.getInstance("SHA-256");
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     // -- 저장된 것들 -------------------------------------------------

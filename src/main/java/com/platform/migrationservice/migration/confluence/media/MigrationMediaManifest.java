@@ -19,8 +19,8 @@ import java.util.List;
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record MigrationMediaManifest(int version, List<Entry> files) {
 
-    /** 지금 쓰는 형식 번호. 바꿀 일이 생기면 올리고 읽는 쪽에서 갈라 본다. */
-    public static final int VERSION = 2;
+    /** 지금 쓰는 형식 번호. 3 = W2(항목마다 blob 원장 id, 스풀은 blobs/{job}/{blobId}.bin). */
+    public static final int VERSION = 3;
 
     public MigrationMediaManifest {
         files = files == null ? List.of() : List.copyOf(files);
@@ -40,7 +40,12 @@ public record MigrationMediaManifest(int version, List<Entry> files) {
      */
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record Entry(String filename, String contentType, long size, String checksum,
-                        int sourceVersion) {
+                        int sourceVersion, Long blobId) {
+
+        /** W2 이전 형식(스테이징 파일이 sha 이름) — blob 원장이 없다. */
+        public Entry(String filename, String contentType, long size, String checksum, int sourceVersion) {
+            this(filename, contentType, size, checksum, sourceVersion, null);
+        }
 
         /** 같은 파일의 같은 원본 버전인가 — 재다운로드를 건너뛸 판정 키다. */
         public String stagingKey() {

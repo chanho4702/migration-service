@@ -178,7 +178,7 @@ class ConfluenceDcStageHandlerTest extends WikiImportTestSupport {
     void MEDIA_COPY는_상한을_넘는_첨부를_건너뛰고_경고한다() {
         dc.putPage("10001", "서비스 운영 가이드", null,
                 "<p><ac:link><ri:attachment ri:filename=\"huge.bin\"/></ac:link></p>", 27, List.of(),
-                List.of(FakeConfluenceDcServer.oversized("huge.bin", 10_000_000_000L)),
+                List.of(FakeConfluenceDcServer.oversized("huge.bin", 60_000_000_000L)),
                 FakeConfluenceDcServer.FakeRestrictions.none());
         MigrationItem item = enqueue("10001", "27");
         extract.handle(work(item, MigrationStage.EXTRACT, "27"));

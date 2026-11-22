@@ -98,8 +98,10 @@ public class MigrationPayloadStore {
     }
 
     public StoredPayload require(long itemId, MigrationPayloadKind kind) {
-        return read(itemId, kind)
-                .orElseThrow(() -> MigrationStageException.permanent(PAYLOAD_MISSING));
+        return read(itemId, kind).orElseThrow(() -> {
+            log.warn("앞 단계 산출물이 없다: item={} kind={}", itemId, kind);
+            return MigrationStageException.permanent(PAYLOAD_MISSING);
+        });
     }
 
     /** 항목이 끝났다 — 다시 쓸 일이 없는 중간 산출물을 지운다. 실패는 삼킨다(정비 루프가 잡 단위로 다시 지운다). */
@@ -190,6 +192,7 @@ public class MigrationPayloadStore {
     private String readFile(String ref) {
         Path target = staging.dir().resolve(ref).normalize();
         if (!Files.exists(target)) {
+            log.warn("산출물 파일이 없다: {}", ref);
             throw MigrationStageException.permanent(PAYLOAD_MISSING);
         }
         try (InputStream in = new GZIPInputStream(Files.newInputStream(target), 64 * 1024)) {

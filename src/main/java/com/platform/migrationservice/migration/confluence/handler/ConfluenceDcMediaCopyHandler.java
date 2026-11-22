@@ -15,7 +15,11 @@ import com.platform.migrationservice.migration.confluence.dc.ConfluenceDcCodes;
 import com.platform.migrationservice.migration.confluence.dc.ConfluenceDcCredentials;
 import com.platform.migrationservice.migration.confluence.dc.ConfluenceDcProperties;
 import com.platform.migrationservice.migration.confluence.media.MigrationMediaManifest;
-import com.platform.migrationservice.migration.confluence.media.MigrationMediaStaging;
+import com.platform.migrationservice.migration.MigrationItemIntake;
+import com.platform.migrationservice.migration.blob.BlobLedger;
+import com.platform.migrationservice.migration.blob.BlobSource;
+import com.platform.migrationservice.migration.blob.BlobTransferService;
+import com.platform.migrationservice.migration.discovery.DiscoveredBlob;
 import com.platform.migrationservice.migration.ir.DocumentIrValidationException;
 import com.platform.migrationservice.migration.model.MigrationObjectMapping;
 import com.platform.migrationservice.migration.model.MigrationPayloadKind;
@@ -40,6 +44,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -48,6 +53,10 @@ import java.util.Map;
 
 /**
  * 첨부 본체를 원본에서 받아 **스테이징**하고, 그 사실을 IR에 반영한다(M2 §4.1).
+ *
+ * <p>W2부터 첨부는 blob 원장 행이다. 바이트는 스트림으로 스테이징 스풀({@code blobs/{job}/{blobId}.bin})에
+ * 받으며 sha256을 같이 계산한다 — 메모리에 담지 않으므로 크기 상한은 힙이 아니라 설정(기본 50GiB)이다.
+ * 재시도는 원장에 지문이 있고 스풀이 남아 있으면 다시 받지 않는다. 위키 업로드는 RESOLVE가 한다.
  *
  * 왜 받아 두기만 하는가: 이 단계는 RESOLVE보다 먼저 돌아 대상 페이지가 아직 없다. 첨부 레코드는
  * 페이지에 매달리므로 만들 수 없고, 그렇다고 RESOLVE에서 받으면 재시도마다 원본을 통째로 다시
@@ -73,7 +82,9 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
     private final MigrationObjectMappingRepository mappings;
     private final WikiImportApi wiki;
     private final MigrationPayloadStore payloads;
-    private final MigrationMediaStaging staging;
+    private final BlobTransferService transfer;
+    private final BlobLedger blobs;
+    private final MigrationItemIntake intake;
     private final ConfluenceStorageNormalizer normalizer;
     private final MigrationIssueReset issueReset;
     private final ObjectMapper objectMapper;
@@ -139,13 +150,27 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
                                        JsonNode snapshot, List<SourceAttachment> files) {
         MigrationSource source = sources.findById(work.jobId())
                 .orElseThrow(() -> MigrationStageException.permanent(ConfluenceDcIssues.SOURCE_MISSING));
+        if (source.getAuthToken() == null) {
+            throw MigrationStageException.permanent(ConfluenceDcIssues.SOURCE_MISSING);
+        }
         ConfluenceDcCredentials credentials = new ConfluenceDcCredentials(
                 source.getBaseUrl(), source.getSpaceKey(), source.getAuthToken());
         String pageId = snapshot.path("content").path("id").asText("");
 
-        Map<String, MigrationMediaManifest.Entry> staged = existingManifest(work.itemId());
         List<MigrationMediaManifest.Entry> entries = new ArrayList<>();
         List<MigrationStageIssue> issues = new ArrayList<>();
+
+        // 첨부를 blob 원장에 먼저 올린다(W2) — 진행·바이트 집계와 재시도 시 "이미 받은 것"의 정본이 된다.
+        List<DiscoveredBlob> declared = new ArrayList<>();
+        for (SourceAttachment file : files) {
+            if (file.size() > properties.maxAttachmentBytes()) {
+                continue;
+            }
+            declared.add(new DiscoveredBlob(work.externalObjectId(), blobKey(work, file), locator(pageId, file),
+                    file.filename(), file.mediaType(), file.size() > 0 ? file.size() : null, null,
+                    String.valueOf(file.version())));
+        }
+        intake.upsertBlobs(work.jobId(), declared);
 
         for (SourceAttachment file : files) {
             if (file.size() > properties.maxAttachmentBytes()) {
@@ -153,21 +178,22 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
                         "attachment:" + file.filename()));
                 continue;
             }
-            MigrationMediaManifest.Entry reused = staged.get(file.stagingKey());
-            if (reused != null) {
-                // 앞선 시도가 이미 받아 뒀다. 같은 바이트를 다시 긁는 것은 원본에 대한 예의가 아니다.
-                entries.add(reused);
+            BlobLedger.BlobRow row = blobs.findByKey(work.jobId(), blobKey(work, file)).orElse(null);
+            if (row == null) {
                 continue;
             }
-            byte[] bytes;
+            BlobSource download = new DcAttachmentSource(credentials, pageId, file);
+            BlobTransferService.Staged staged;
             try {
-                bytes = client.downloadAttachment(credentials, pageId, file.filename(), file.version());
+                staged = transfer.stage(work.jobId(), row.id(), download, file.size() > 0 ? file.size() : null);
             } catch (MigrationStageException exception) {
-                if (ConfluenceDcCodes.UNAVAILABLE.equals(exception.getCode())) {
-                    // 원본이 잠시 못 받는 상태다. 삼키면 첨부 빠진 문서가 "성공"으로 남는다.
+                if (exception.isRetryable()) {
+                    // 원본이 잠시 못 받는 상태다(속도 제한 포함). 삼키면 첨부 빠진 문서가 "성공"으로 남는다.
                     throw exception;
                 }
-                if (ConfluenceDcCodes.ATTACHMENT_TOO_LARGE.equals(exception.getCode())) {
+                if (BlobTransferService.TOO_LARGE.equals(exception.getCode())
+                        || ConfluenceDcCodes.ATTACHMENT_TOO_LARGE.equals(exception.getCode())) {
+                    blobs.deadLetter(work.jobId(), row.id(), ConfluenceDcIssues.ATTACHMENT_TOO_LARGE, Instant.now());
                     issues.add(MigrationStageIssue.warning(ConfluenceDcIssues.ATTACHMENT_TOO_LARGE,
                             "attachment:" + file.filename()));
                     continue;
@@ -175,18 +201,57 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
                 // 404·권한 부족 등 — 파일 하나 때문에 문서 전체를 데드레터로 보내지 않는다.
                 log.warn("첨부를 받지 못했다: job={} item={} code={}",
                         work.jobId(), work.itemId(), exception.getCode());
+                blobs.deadLetter(work.jobId(), row.id(), exception.getCode(), Instant.now());
                 issues.add(MigrationStageIssue.warning(ConfluenceDcIssues.ATTACHMENT_NOT_COPIED,
                         "attachment:" + file.filename()));
                 continue;
             }
-            MigrationMediaStaging.StagedFile stored = staging.stage(bytes);
-            entries.add(new MigrationMediaManifest.Entry(file.filename(), stored.contentType(),
-                    stored.sizeBytes(), stored.checksum(), file.version()));
+            String contentType = staged.contentType() != null ? staged.contentType()
+                    : file.mediaType() != null ? file.mediaType() : "application/octet-stream";
+            entries.add(new MigrationMediaManifest.Entry(file.filename(), contentType, staged.size(),
+                    staged.sha256(), file.version(), row.id()));
         }
 
         writeManifest(work.itemId(), entries);
         issues.addAll(renormalize(work, snapshotPayload, snapshot, entries));
         return MigrationStageOutcome.ok(issues);
+    }
+
+    /** 첨부의 잡 안 고유 키 — 원본 페이지·파일명·버전. 같은 첨부를 다시 담아도 한 행이다. */
+    static String blobKey(MigrationStageWork work, SourceAttachment file) {
+        return "dc-att:" + work.externalObjectId() + ":" + file.filename() + "@" + file.version();
+    }
+
+    private String locator(String pageId, SourceAttachment file) {
+        var node = objectMapper.createObjectNode();
+        node.put("provider", "CONFLUENCE_DC");
+        node.put("pageId", pageId);
+        node.put("filename", file.filename());
+        node.put("version", file.version());
+        return node.toString();
+    }
+
+    /** DC 첨부 다운로드 — 한 번만 읽히는 HTTP 스트림이라 엔진이 스풀한다. */
+    private final class DcAttachmentSource implements BlobSource {
+        private final ConfluenceDcCredentials credentials;
+        private final String pageId;
+        private final SourceAttachment file;
+
+        DcAttachmentSource(ConfluenceDcCredentials credentials, String pageId, SourceAttachment file) {
+            this.credentials = credentials;
+            this.pageId = pageId;
+            this.file = file;
+        }
+
+        @Override
+        public java.io.InputStream open(long offset) {
+            return client.openAttachment(credentials, pageId, file.filename(), file.version());
+        }
+
+        @Override
+        public boolean repeatable() {
+            return false;
+        }
     }
 
     /**
@@ -228,22 +293,6 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
                 .toList();
     }
 
-    private Map<String, MigrationMediaManifest.Entry> existingManifest(long itemId) {
-        return payloads.read(itemId, MigrationPayloadKind.MEDIA_MANIFEST)
-                .map(payload -> {
-                    Map<String, MigrationMediaManifest.Entry> byKey = new LinkedHashMap<>();
-                    for (MigrationMediaManifest.Entry entry : readManifest(payload.body()).files()) {
-                        // 목록에 있어도 받아 둔 파일이 사라졌으면(볼륨 초기화) 없는 것으로 본다 —
-                        // 다시 받는 편이 첨부 없는 문서를 성공으로 남기는 것보다 낫다.
-                        if (staging.locate(entry.checksum()).isPresent()) {
-                            byKey.put(entry.stagingKey(), entry);
-                        }
-                    }
-                    return byKey;
-                })
-                .orElseGet(LinkedHashMap::new);
-    }
-
     private MigrationMediaManifest readManifest(String body) {
         try {
             return objectMapper.readValue(body, MigrationMediaManifest.class);
@@ -270,8 +319,11 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
             if (filename.isBlank()) {
                 continue;
             }
-            files.add(new SourceAttachment(filename, file.path("fileSize").asLong(0),
-                    file.path("version").asInt(1)));
+            JsonNode extensions = file.path("extensions");
+            long size = extensions.path("fileSize").asLong(file.path("fileSize").asLong(0));
+            String mediaType = extensions.path("mediaType").asText(null);
+            files.add(new SourceAttachment(filename, size,
+                    file.path("version").path("number").asInt(file.path("version").asInt(1)), mediaType));
         }
         return files;
     }
@@ -296,9 +348,6 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
         }
     }
 
-    private record SourceAttachment(String filename, long size, int version) {
-        String stagingKey() {
-            return filename + "@" + version;
-        }
+    record SourceAttachment(String filename, long size, int version, String mediaType) {
     }
 }
