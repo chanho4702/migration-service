@@ -35,6 +35,28 @@ public interface NotionExportIndex {
     long assetCount();
 
     /**
+     * 버퍼에 쌓인 쓰기를 내보낸다. 원장 구현은 배치(1,000건)로 넣으므로 {@code put*}의 반환값이 중복을 즉시 알 수
+     * 없다 — 발견 단계가 끝에 한 번 부르고, 그 뒤의 {@link #pageCount()}·{@link #assetCount()}·{@link #duplicates()}가
+     * 정확한 값이다. 메모리 구현은 할 일이 없다.
+     */
+    default void flush() {
+    }
+
+    /** {@link #flush()} 때 알게 된 파트 간 중복 경로 수(즉시 판정하는 구현은 0 — put이 false로 알렸다). */
+    default long duplicates() {
+        return 0;
+    }
+
+    /** 여러 경로를 한 번에 — 원장 구현은 질의 한 번(ANY 배열)으로 푼다. 없는 경로는 결과에 없다. */
+    default java.util.Map<String, PageEntry> pages(java.util.Collection<String> paths) {
+        java.util.Map<String, PageEntry> found = new java.util.HashMap<>();
+        for (String path : paths) {
+            page(path).ifPresent(entry -> found.put(path, entry));
+        }
+        return found;
+    }
+
+    /**
      * @param pageId         정본 UUID(파일명 후보 또는 경로에서 만든 합성 id)
      * @param syntheticId    파일명에 id가 없어 경로로 만든 id인가 — API 델타와 대조되지 않는다
      * @param sitemapParentId 사이트맵이 준 부모 id(없으면 null)

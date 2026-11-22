@@ -12,7 +12,9 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -96,6 +98,13 @@ public final class NotionExportScanner {
         } catch (UncheckedIOException exception) {
             throw exception.getCause();
         }
+        // 원장 색인은 배치로 넣어 중복을 끝에서야 안다 — 수는 색인이 센 값이 정본이다.
+        index.flush();
+        counters.pages = index.pageCount();
+        counters.assets = index.assetCount();
+        if (index.duplicates() > 0) {
+            counters.issue(MigrationIssueSeverity.WARNING, "ARCHIVE_DUPLICATE_PATH", "/duplicates/" + index.duplicates());
+        }
 
         if (counters.pages == 0) {
             if (counters.markdown > 0) {
@@ -123,6 +132,7 @@ public final class NotionExportScanner {
         boolean sitemap = false;
         if (counters.sitemap != null) {
             sitemap = applySitemap(archive, index, counters, counters.sitemapPath, counters.sitemap);
+            index.flush();
         }
         return new NotionExportScanSummary(archive.partCount(), counters.entries, counters.pages,
                 counters.assets, counters.declaredBytes, sitemap, List.copyOf(counters.issues), counters.issueTotal);
@@ -134,6 +144,10 @@ public final class NotionExportScanner {
      */
     public void forEachPage(NotionArchive archive, NotionExportIndex index,
                             Consumer<NotionExportPageRef> consumer) throws IOException {
+        // 페이지마다 색인을 따로 묻지 않고 1,000건씩 묶어 한 번에 묻는다(원장 색인이면 질의 1회).
+        // 중앙 디렉터리 순서는 그대로 흘린다 — 발견 커서("흘린 수")가 그 순서에 기댄다.
+        List<String[]> chunk = new ArrayList<>(PAGE_CHUNK);
+        List<ZipEntryLocator> locators = new ArrayList<>(PAGE_CHUNK);
         try {
             archive.forEachEntry(entry -> {
                 if (entry.directory()) {
@@ -144,18 +158,87 @@ public final class NotionExportScanner {
                 if (!("html".equals(extension) || "htm".equals(extension)) || isSitemap(path)) {
                     return;
                 }
-                Optional<NotionExportIndex.PageEntry> found = index.page(path);
-                if (found.isEmpty() || !found.get().locator().equals(entry.locator())) {
-                    return;
+                chunk.add(new String[]{path});
+                locators.add(entry.locator());
+                if (chunk.size() >= PAGE_CHUNK) {
+                    emit(index, chunk, locators, consumer);
                 }
-                NotionExportIndex.PageEntry page = found.get();
-                ParentLookup parent = parentOf(index, path, page);
-                consumer.accept(new NotionExportPageRef(path, page.pageId(), page.syntheticId(),
-                        NotionExportIds.titleFromName(NotionExportPaths.fileName(path)),
-                        parent.parentId(), depth(path), page.locator()));
             });
         } catch (UncheckedIOException exception) {
             throw exception.getCause();
+        }
+        if (!chunk.isEmpty()) {
+            emit(index, chunk, locators, consumer);
+        }
+    }
+
+    static final int PAGE_CHUNK = 1_000;
+
+    private static void emit(NotionExportIndex index, List<String[]> chunk, List<ZipEntryLocator> locators,
+                             Consumer<NotionExportPageRef> consumer) {
+        Set<String> wanted = new LinkedHashSet<>();
+        for (String[] row : chunk) {
+            String path = row[0];
+            wanted.add(path);
+            String directory = NotionExportPaths.parent(path);
+            while (!directory.isEmpty()) {
+                wanted.add(directory + ".html");
+                directory = NotionExportPaths.parent(directory);
+            }
+        }
+        Map<String, NotionExportIndex.PageEntry> known = index.pages(wanted);
+        NotionExportIndex lookup = new MapBackedLookup(known);
+        for (int i = 0; i < chunk.size(); i++) {
+            String path = chunk.get(i)[0];
+            NotionExportIndex.PageEntry page = known.get(path);
+            // 파트 간 중복 경로의 뒷 사본은 건너뛴다(색인의 좌표와 다르다)
+            if (page == null || !page.locator().equals(locators.get(i))) {
+                continue;
+            }
+            ParentLookup parent = parentOf(lookup, path, page);
+            consumer.accept(new NotionExportPageRef(path, page.pageId(), page.syntheticId(),
+                    NotionExportIds.titleFromName(NotionExportPaths.fileName(path)),
+                    parent.parentId(), depth(path), page.locator()));
+        }
+        chunk.clear();
+        locators.clear();
+    }
+
+    /** 미리 받아 둔 페이지 맵으로 {@link #parentOf}를 돌리는 읽기 전용 색인. */
+    private record MapBackedLookup(Map<String, NotionExportIndex.PageEntry> known) implements NotionExportIndex {
+        @Override
+        public boolean putPage(String path, String pageId, boolean syntheticId, ZipEntryLocator locator) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean putAsset(String path, ZipEntryLocator locator) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Optional<PageEntry> page(String path) {
+            return Optional.ofNullable(known.get(path));
+        }
+
+        @Override
+        public Optional<ZipEntryLocator> asset(String path) {
+            return Optional.empty();
+        }
+
+        @Override
+        public void setSitemapParent(String childPath, String parentPageId) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long pageCount() {
+            return known.size();
+        }
+
+        @Override
+        public long assetCount() {
+            return 0;
         }
     }
 
@@ -242,16 +325,27 @@ public final class NotionExportScanner {
         try (InputStream input = archive.open(locator)) {
             document = Jsoup.parse(input, StandardCharsets.UTF_8.name(), "");
         }
-        Map<Element, String> pageByItem = new HashMap<>();
+        Map<Element, String> candidates = new HashMap<>();
         for (Element item : document.select("li")) {
             Element anchor = item.selectFirst("> a[href], > span > a[href], > div > a[href]");
             if (anchor == null) {
                 continue;
             }
             NotionExportPaths.resolveRelative(sitemapPath, anchor.attr("href"))
-                    .flatMap(target -> index.page(target).map(entry -> target))
-                    .ifPresent(target -> pageByItem.put(item, target));
+                    .ifPresent(target -> candidates.put(item, target));
         }
+        // 링크 대상이 실제 페이지인지 한 번에 확인한다(원장 색인이면 질의 몇 번)
+        Map<String, NotionExportIndex.PageEntry> known = new HashMap<>();
+        List<String> targets = new ArrayList<>(new LinkedHashSet<>(candidates.values()));
+        for (int from = 0; from < targets.size(); from += PAGE_CHUNK) {
+            known.putAll(index.pages(targets.subList(from, Math.min(targets.size(), from + PAGE_CHUNK))));
+        }
+        Map<Element, String> pageByItem = new HashMap<>();
+        candidates.forEach((item, target) -> {
+            if (known.containsKey(target)) {
+                pageByItem.put(item, target);
+            }
+        });
         int applied = 0;
         for (Map.Entry<Element, String> child : pageByItem.entrySet()) {
             Element ancestor = child.getKey().parent();
@@ -261,10 +355,9 @@ public final class NotionExportScanner {
             if (ancestor == null) {
                 continue;
             }
-            String parentPath = pageByItem.get(ancestor);
-            Optional<NotionExportIndex.PageEntry> parent = index.page(parentPath);
-            if (parent.isPresent()) {
-                index.setSitemapParent(child.getValue(), parent.get().pageId());
+            NotionExportIndex.PageEntry parent = known.get(pageByItem.get(ancestor));
+            if (parent != null) {
+                index.setSitemapParent(child.getValue(), parent.pageId());
                 applied++;
             }
         }
