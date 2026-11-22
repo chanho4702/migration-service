@@ -258,8 +258,12 @@ public class MigrationWorkerService {
         // 첨부 하나의 실패(상한 초과·원본 없음)는 문서 경고로 이미 남는다 — 잡 결말은 문서 데드레터로만 가른다.
         // (승인된 손실 = COMPLETED_WITH_WARNINGS 판정은 W5.)
         long dead = snapshot.count("PAGE", MigrationItemStatus.DEAD_LETTER);
+        long skipped = snapshot.count("PAGE", MigrationItemStatus.SKIPPED);
         if (dead > 0) {
             job.fail(now);
+        } else if (skipped > 0) {
+            // 관리자가 사유와 함께 건너뛴 항목 = 승인된 손실(W5, §C-7).
+            job.completeWithWarnings(now);
         } else {
             job.complete(now);
         }

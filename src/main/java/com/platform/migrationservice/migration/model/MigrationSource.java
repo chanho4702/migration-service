@@ -101,6 +101,12 @@ public class MigrationSource {
         return true;
     }
 
+    /** 파기한 비밀을 다시 넣는다(델타·데드레터 재시도 전). */
+    public void replaceCredentials(String secret) {
+        this.authToken = requireText(secret, "secret", 16384);
+        this.credentialsForgottenAt = null;
+    }
+
     /** 발견 결과를 기록한다. 재발견은 누적이 아니라 그 시점의 총계로 덮어쓴다. */
     public void recordDiscovery(int discoveredCount, String sourceSpaceName, Instant now) {
         if (discoveredCount < 0) {

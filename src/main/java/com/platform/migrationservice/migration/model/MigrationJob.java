@@ -137,6 +137,30 @@ public class MigrationJob {
         status = MigrationJobStatus.COMPLETED;
     }
 
+    /** 승인된 손실(건너뛴 항목)만 남기고 끝났다(W5). */
+    public void completeWithWarnings(Instant now) {
+        requireStatus(MigrationJobStatus.RUNNING);
+        completedAt = MigrationSourceKey.require(now, "now");
+        status = MigrationJobStatus.COMPLETED_WITH_WARNINGS;
+    }
+
+    /** 끝난 잡의 데드레터를 다시 돌린다(W5) — 마감을 풀고 RUNNING으로. */
+    public void reopen() {
+        if (status != MigrationJobStatus.FAILED && status != MigrationJobStatus.COMPLETED
+                && status != MigrationJobStatus.COMPLETED_WITH_WARNINGS) {
+            throw new IllegalStateException("Migration job cannot reopen from " + status);
+        }
+        completedAt = null;
+        status = MigrationJobStatus.RUNNING;
+    }
+
+    /** 실패로 끝난 잡의 남은 데드레터를 관리자가 전부 건너뛰었다 — 결말을 "경고와 함께 완료"로 고친다. */
+    public void settleWithWarnings() {
+        if (status == MigrationJobStatus.FAILED) {
+            status = MigrationJobStatus.COMPLETED_WITH_WARNINGS;
+        }
+    }
+
     public void fail(Instant now) {
         if (status != MigrationJobStatus.PENDING && status != MigrationJobStatus.RUNNING
                 && status != MigrationJobStatus.PAUSED) {

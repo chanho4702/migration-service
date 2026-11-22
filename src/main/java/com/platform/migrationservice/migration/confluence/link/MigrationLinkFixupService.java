@@ -9,6 +9,7 @@ import com.platform.migrationservice.migration.model.MigrationIssueSeverity;
 import com.platform.migrationservice.migration.repository.MigrationSourceRepository;
 import com.platform.migrationservice.migration.worker.MigrationJobIssueWriter;
 import lombok.RequiredArgsConstructor;
+import java.util.List;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
@@ -36,6 +37,7 @@ public class MigrationLinkFixupService {
     private final MigrationObjectMappingRepository mappings;
     private final MigrationLinkFixupWriter writer;
     private final MigrationJobIssueWriter jobIssues;
+    private final org.springframework.jdbc.core.JdbcTemplate jdbc;
 
     /**
      * 이 잡이 만든 문서들의 임시 링크를 해석한다. 실패해도 잡의 결말을 바꾸지 않는다 —
@@ -58,7 +60,15 @@ public class MigrationLinkFixupService {
 
         int touched = 0;
         int failed = 0;
-        for (MigrationObjectMapping mapping : mappings.findByLastJobIdOrderByIdAsc(jobId)) {
+        // 키셋으로 500건씩 훑고 커서를 남긴다(S-17·S-45) — 수백만 문서 정리가 중간에 끊겨도 그 자리부터 잇는다.
+        long after = cursor(jobId);
+        while (true) {
+            List<MigrationObjectMapping> batch = mappings.findTop500ByLastJobIdAndIdGreaterThanOrderByIdAsc(jobId, after);
+            if (batch.isEmpty()) {
+                break;
+            }
+            for (MigrationObjectMapping mapping : batch) {
+            after = mapping.getId();
             if (mapping.getTargetPageId() == null) {
                 continue;
             }
@@ -74,7 +84,10 @@ public class MigrationLinkFixupService {
                         MigrationJobIssueWriter.LINK_FIXUP_FAILED,
                         "page:" + mapping.getTargetPageId());
             }
+            }
+            saveCursor(jobId, after, false);
         }
+        saveCursor(jobId, after, true);
         if (touched > 0) {
             log.info("이관 링크 정리 완료: job={} 문서={}건", jobId, touched);
         }
@@ -82,6 +95,33 @@ public class MigrationLinkFixupService {
             log.warn("이관 링크 정리에서 {}건이 실패했다: job={}", failed, jobId);
         }
         return new Result(touched, failed);
+    }
+
+    /** 관리자가 다시 돌릴 때 — 커서를 지우고 처음부터. */
+    public Result rerun(long jobId) {
+        jdbc.update("DELETE FROM migration_discovery_checkpoint WHERE job_id = ? AND cursor_key = ?", jobId, CURSOR);
+        return run(jobId);
+    }
+
+    static final String CURSOR = "link-fixup";
+
+    /** 끝난 정리는 처음부터, 끊긴 정리는 남긴 자리부터. */
+    private long cursor(long jobId) {
+        List<java.util.Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT cursor, done FROM migration_discovery_checkpoint WHERE job_id = ? AND cursor_key = ?", jobId, CURSOR);
+        if (rows.isEmpty() || Boolean.TRUE.equals(rows.get(0).get("done")) || rows.get(0).get("cursor") == null) {
+            return 0;
+        }
+        return Long.parseLong((String) rows.get(0).get("cursor"));
+    }
+
+    private void saveCursor(long jobId, long after, boolean done) {
+        jdbc.update("""
+                INSERT INTO migration_discovery_checkpoint (job_id, cursor_key, cursor, done, updated_at)
+                VALUES (?, ?, ?, ?, now())
+                ON CONFLICT (job_id, cursor_key) DO UPDATE SET cursor = EXCLUDED.cursor, done = EXCLUDED.done,
+                       updated_at = now()
+                """, jobId, CURSOR, String.valueOf(after), done);
     }
 
     /** @param touched 본문이 실제로 바뀐 문서 수 @param failed 정리하지 못한 문서 수 */

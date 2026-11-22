@@ -378,7 +378,7 @@ public class MigrationJobService {
         if (!job.getStatus().isTerminal() || job.getStatus() == MigrationJobStatus.CANCELLED) {
             throw new ConflictException("끝난 작업에만 링크 정리를 다시 돌릴 수 있습니다: " + job.getStatus());
         }
-        MigrationLinkFixupService.Result result = linkFixup.run(jobId);
+        MigrationLinkFixupService.Result result = linkFixup.rerun(jobId);
         return new MigrationLinkFixupResponse(jobId, result.touched(), result.failed());
     }
 

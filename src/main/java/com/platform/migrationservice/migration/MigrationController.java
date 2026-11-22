@@ -17,6 +17,11 @@ import com.platform.migrationservice.migration.dto.MigrationJobStatusResponse;
 import com.platform.migrationservice.migration.dto.MigrationPreflightRequest;
 import com.platform.migrationservice.migration.dto.MigrationPreflightResponse;
 import com.platform.migrationservice.migration.dto.MigrationRunRequest;
+import com.platform.migrationservice.migration.dto.MigrationCredentialsRequest;
+import com.platform.migrationservice.migration.dto.MigrationItemSelection;
+import com.platform.migrationservice.migration.dto.MigrationItemsAffected;
+import com.platform.migrationservice.migration.dto.MigrationReconciliationResponse;
+import org.springframework.web.bind.annotation.PutMapping;
 import com.platform.migrationservice.migration.model.MigrationItemStatus;
 import com.platform.migrationservice.migration.model.MigrationStage;
 import com.platform.migrationservice.migration.report.MigrationJobResponse;
@@ -55,6 +60,51 @@ public class MigrationController {
     private final MigrationJobService migrations;
     private final MigrationJobStatusService statuses;
     private final MigrationSourceService sourcesService;
+    private final MigrationRecoveryService recovery;
+
+    @Operation(summary = "데드레터 항목을 다시 돌린다 — 끝난 작업이면 다시 연다")
+    @ApiFailures("409")
+    @PostMapping("/{jobId}/items/retry")
+    public MigrationItemsAffected retryItems(@AuthenticationPrincipal Jwt jwt, @PathVariable long jobId,
+                                             @Valid @RequestBody MigrationItemSelection req) {
+        return recovery.retry(userId(jwt), jobId, req);
+    }
+
+    @Operation(summary = "항목을 사유와 함께 건너뛴다(승인된 손실)")
+    @PostMapping("/{jobId}/items/skip")
+    public MigrationItemsAffected skipItems(@AuthenticationPrincipal Jwt jwt, @PathVariable long jobId,
+                                            @Valid @RequestBody MigrationItemSelection req) {
+        return recovery.skip(userId(jwt), jobId, req);
+    }
+
+    @Operation(summary = "끝난 작업의 원본 자격증명을 다시 넣는다 — 재시도·델타 전")
+    @ApiFailures("409")
+    @PutMapping("/{jobId}/source/credentials")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void replaceCredentials(@AuthenticationPrincipal Jwt jwt, @PathVariable long jobId,
+                                   @Valid @RequestBody MigrationCredentialsRequest req) {
+        recovery.replaceCredentials(userId(jwt), jobId, req.secret());
+    }
+
+    @Operation(summary = "끝난 작업의 원본·원장·위키 대조 리포트를 조회한다(없으면 계산을 시작한다)")
+    @ApiFailures("409")
+    @GetMapping("/{jobId}/reconciliation")
+    public MigrationReconciliationResponse reconciliation(@AuthenticationPrincipal Jwt jwt, @PathVariable long jobId,
+                                                          @Parameter(description = "true면 다시 계산한다")
+                                                          @RequestParam(defaultValue = "false") boolean refresh) {
+        return recovery.reconciliation(userId(jwt), jobId, refresh);
+    }
+
+    @Operation(summary = "대조 리포트를 CSV로 내려받는다")
+    @ApiFailures("409")
+    @GetMapping(value = "/{jobId}/reconciliation.csv", produces = "text/csv")
+    public org.springframework.http.ResponseEntity<String> reconciliationCsv(@AuthenticationPrincipal Jwt jwt,
+                                                                             @PathVariable long jobId) {
+        return org.springframework.http.ResponseEntity.ok()
+                .header("Content-Disposition", "attachment; filename=\"migration-" + jobId + "-reconciliation.csv\"")
+                .contentType(org.springframework.http.MediaType.parseMediaType("text/csv; charset=UTF-8"))
+                .body(recovery.reconciliationCsv(userId(jwt), jobId));
+    }
 
     /** 잡 만들기 전 점검 — 스테이징·위키 저장소·원본 접근·아카이브 판별. 차단 항목이 있으면 blocked. */
     @Operation(summary = "이관 원본·스테이징·위키 저장소를 잡 만들기 전에 점검한다")
