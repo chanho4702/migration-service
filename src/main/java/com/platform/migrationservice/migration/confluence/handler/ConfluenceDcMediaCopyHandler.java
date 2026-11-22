@@ -183,6 +183,13 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
             if (row == null) {
                 continue;
             }
+            if (row.completed()) {
+                // 이 첨부(같은 파일·같은 원본 버전)는 이미 위키에 있다 — 다시 받지도 보내지도 않는다(델타·재시도).
+                entries.add(new MigrationMediaManifest.Entry(file.filename(),
+                        row.mediaType() != null ? row.mediaType() : "application/octet-stream",
+                        row.transferredBytes(), row.actualSha256(), file.version(), row.id()));
+                continue;
+            }
             BlobSource download = new DcAttachmentSource(credentials, pageId, file);
             BlobTransferService.Staged staged;
             try {

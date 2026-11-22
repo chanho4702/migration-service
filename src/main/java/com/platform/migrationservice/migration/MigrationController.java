@@ -61,6 +61,7 @@ public class MigrationController {
     private final MigrationJobStatusService statuses;
     private final MigrationSourceService sourcesService;
     private final MigrationRecoveryService recovery;
+    private final com.platform.migrationservice.migration.delta.MigrationDeltaService delta;
 
     @Operation(summary = "데드레터 항목을 다시 돌린다 — 끝난 작업이면 다시 연다")
     @ApiFailures("409")
@@ -186,7 +187,37 @@ public class MigrationController {
     @PostMapping("/{jobId}/runs")
     public MigrationJobResponse run(@AuthenticationPrincipal Jwt jwt, @PathVariable long jobId,
                                     @Valid @RequestBody MigrationRunRequest req) {
+        if (req.type() == MigrationRunRequest.Type.DELTA) {
+            delta.startDelta(userId(jwt), jobId, Instant.now(), false);
+            return migrations.get(userId(jwt), jobId);
+        }
         return migrations.run(userId(jwt), jobId, req.type().name(), Instant.now());
+    }
+
+    @Operation(summary = "이관 작업의 실행(FULL·DELTA) 이력을 조회한다")
+    @GetMapping("/{jobId}/runs")
+    public List<com.platform.migrationservice.migration.delta.MigrationDeltaService.Run> runs(
+            @AuthenticationPrincipal Jwt jwt, @PathVariable long jobId) {
+        return delta.runs(userId(jwt), jobId);
+    }
+
+    @Operation(summary = "원본에서 사라진 문서(삭제 후보)를 키셋으로 조회한다")
+    @GetMapping("/{jobId}/delete-candidates")
+    public com.platform.migrationservice.migration.delta.MigrationDeltaService.CandidatePage deleteCandidates(
+            @AuthenticationPrincipal Jwt jwt, @PathVariable long jobId,
+            @Parameter(description = "이 후보 id 다음부터(키셋)") @RequestParam(required = false) Long after,
+            @Parameter(description = "최대 개수(1~500)") @RequestParam(defaultValue = "100") int limit) {
+        return delta.candidates(userId(jwt), jobId, after, limit);
+    }
+
+    @Operation(summary = "삭제 후보를 승인해 위키 휴지통으로 보낸다(삭제 전파가 켜진 작업만)")
+    @ApiFailures("409")
+    @PostMapping("/{jobId}/delete-candidates/approve")
+    public com.platform.migrationservice.migration.delta.MigrationDeltaService.Approval approveDeleteCandidates(
+            @AuthenticationPrincipal Jwt jwt, @PathVariable long jobId,
+            @Valid @RequestBody com.platform.migrationservice.migration.dto.MigrationDeleteApprovalRequest req) {
+        return delta.approve(userId(jwt), jobId, req.ids(), Boolean.TRUE.equals(req.all()),
+                Boolean.TRUE.equals(req.confirmLargeDelete()));
     }
 
     @Operation(summary = "실행 중인 이관 작업을 일시정지한다 — 진행 중이던 항목은 끝까지 간다")

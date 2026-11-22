@@ -268,6 +268,8 @@ public class MigrationWorkerService {
             job.complete(now);
         }
         jobs.saveAndFlush(job);
+        jdbc.update("UPDATE migration_run SET status = ?, completed_at = ? WHERE job_id = ? AND completed_at IS NULL",
+                job.getStatus().name(), java.sql.Timestamp.from(now), jobId);
         forgetCredentials(job, now);
         log.info("이관 잡 마감: job={} status={} deadLetters={}", jobId, job.getStatus(), dead);
         scheduleLinkFixup(jobId);

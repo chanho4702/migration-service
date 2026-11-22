@@ -111,6 +111,7 @@ public class MigrationJobService {
     private final MigrationSourcePaths sourcePaths;
     private final SourceRateLimiter rateLimiter;
     private final ObjectMapper json;
+    private final org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
 
     /**
      * 원본에 붙을 수 있는지 확인한다. 여기서만 stage 코드를 HTTP 상태로 바꾼다 — worker 밖에서
@@ -426,6 +427,9 @@ public class MigrationJobService {
         }
         createMappedSpaces(job);
         job.start(now);
+        // FULL 실행 기록(W6 실행 모델). 델타는 MigrationDeltaService가 연다.
+        jdbcTemplate.update("INSERT INTO migration_run (job_id, type, status, started_at) VALUES (?, 'FULL', 'RUNNING', ?)",
+                jobId, java.sql.Timestamp.from(now));
         return MigrationJobResponse.from(job, itemCount);
     }
 
@@ -491,8 +495,7 @@ public class MigrationJobService {
             return start(userId, jobId, now);
         }
         if (type.equalsIgnoreCase("DELTA")) {
-            requireJob(userId, jobId);
-            throw new ConflictException("델타 실행은 아직 지원하지 않습니다");
+            throw new IllegalStateException("DELTA는 MigrationDeltaService가 연다");
         }
         throw new IllegalArgumentException("실행 종류는 FULL 또는 DELTA입니다");
     }

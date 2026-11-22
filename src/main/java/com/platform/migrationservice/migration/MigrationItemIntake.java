@@ -116,6 +116,90 @@ public class MigrationItemIntake {
     }
 
     /**
+     * 델타 실행의 배치(W6). 이번 실행에서 봤다는 표시(last_seen_run)를 남기고, 원본 상태 지문이 바뀐 항목은 처음
+     * 단계로 되돌린다(끝난·건너뛴·데드레터 항목만 — 처리 중인 것은 건드리지 않는다). 새 문서는 새 항목. 변경 판정이
+     * 발견 시점에 끝나므로 바뀌지 않은 문서는 원본 호출(EXTRACT)도 위키 쓰기도 다시 하지 않는다(S-46).
+     *
+     * @return 새로 담겼거나 다시 돌릴 항목 수
+     */
+    public int upsertDelta(long jobId, long runId, List<DiscoveredItem> batch) {
+        if (batch.isEmpty()) {
+            return 0;
+        }
+        int n = batch.size();
+        String[] external = new String[n];
+        String[] keys = new String[n];
+        String[] versions = new String[n];
+        String[] checksums = new String[n];
+        String[] refs = new String[n];
+        String[] parents = new String[n];
+        for (int i = 0; i < n; i++) {
+            DiscoveredItem item = batch.get(i);
+            MigrationItem probe = MigrationItem.pending(jobId, item.externalObjectId(), item.sourceVersion(),
+                    item.sourceChecksum(), item.payloadRef(), item.siblingOrder());
+            external[i] = probe.getExternalObjectId();
+            keys[i] = probe.getSourceKey();
+            versions[i] = probe.getSourceVersion();
+            checksums[i] = probe.getSourceChecksum();
+            refs[i] = probe.getPayloadRef();
+            parents[i] = item.parentExternalId() == null || item.parentExternalId().isBlank()
+                    ? null : truncate(item.parentExternalId(), 512);
+        }
+        Integer touched = jdbc.execute((java.sql.Connection con) -> {
+            int changed;
+            try (var ps = con.prepareStatement("""
+                    UPDATE migration_item m
+                       SET stage = 'EXTRACT', lane = 'META', status = 'PENDING', ready_at = 'epoch', retry_count = 0,
+                           dead_lettered_at = NULL, skip_reason = NULL, deferred_since = NULL,
+                           source_version = d.v, source_checksum = d.c, last_seen_run = ?, missing_streak = 0,
+                           updated_at = now(), lock_version = m.lock_version + 1
+                      FROM unnest(?::text[], ?::text[], ?::text[]) AS d(k, v, c)
+                     WHERE m.job_id = ? AND m.source_key = d.k AND m.source_checksum <> d.c
+                       AND m.status IN ('COMPLETED', 'SKIPPED', 'DEAD_LETTER')
+                    """)) {
+                ps.setLong(1, runId);
+                ps.setArray(2, array(con, "text", keys));
+                ps.setArray(3, array(con, "text", versions));
+                ps.setArray(4, array(con, "text", checksums));
+                ps.setLong(5, jobId);
+                changed = ps.executeUpdate();
+            }
+            int inserted;
+            try (var ps = con.prepareStatement("""
+                    WITH ins AS (
+                        INSERT INTO migration_item AS m (job_id, source_key, external_object_id, source_version,
+                                                         source_checksum, payload_ref, parent_external_id, stage,
+                                                         status, lane, last_seen_run)
+                        SELECT ?, d.k, d.e, d.v, d.c, d.r, d.p, 'EXTRACT', 'PENDING', 'META', ?
+                          FROM unnest(?::text[], ?::text[], ?::text[], ?::text[], ?::text[], ?::text[])
+                               AS d(k, e, v, c, r, p)
+                         WHERE EXISTS (SELECT 1 FROM migration_job j WHERE j.id = ? AND j.status = 'RUNNING')
+                        ON CONFLICT (job_id, source_key) DO UPDATE
+                           SET last_seen_run = EXCLUDED.last_seen_run, missing_streak = 0,
+                               parent_external_id = COALESCE(EXCLUDED.parent_external_id, m.parent_external_id)
+                        RETURNING (m.lock_version = 0) AS inserted)
+                    SELECT count(*) FILTER (WHERE inserted) FROM ins
+                    """)) {
+                ps.setLong(1, jobId);
+                ps.setLong(2, runId);
+                ps.setArray(3, array(con, "text", keys));
+                ps.setArray(4, array(con, "text", external));
+                ps.setArray(5, array(con, "text", versions));
+                ps.setArray(6, array(con, "text", checksums));
+                ps.setArray(7, array(con, "text", refs));
+                ps.setArray(8, array(con, "text", parents));
+                ps.setLong(9, jobId);
+                try (var rs = ps.executeQuery()) {
+                    rs.next();
+                    inserted = rs.getInt(1);
+                }
+            }
+            return changed + inserted;
+        });
+        return touched == null ? 0 : touched;
+    }
+
+    /**
      * 첨부 배치(W2 원장). 소속 문서 항목을 source_key로 찾아 붙인다. 이미 있으면 위치·크기만 갱신한다.
      *
      * @return 소속 문서가 없어 건너뛴 수
