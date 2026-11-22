@@ -64,5 +64,22 @@ GitHub Packages(`com.platform:common-proto`·`common-starter`) 인증은 `GITHUB
 
 테스트는 가짜 원본 DC(`FakeConfluenceDcServer`)와 가짜 위키(`FakeWikiImportServer`) **둘 다 실제
 HTTP 서버**로 띄운다 — 인터페이스를 목으로 갈아 끼우면 JSON 필드 이름·multipart 조립·상태 코드
-해석이 전부 검증을 빠져나간다. `FlywaySchemaValidationTest`는 Docker가 필요하고, 없으면
-`--tests '!*FlywaySchemaValidationTest'`로 제외한다.
+해석이 전부 검증을 빠져나간다.
+
+**DB 테스트는 전부 실제 PostgreSQL(Testcontainers)이다 — Docker가 필요하다.** 원장이 `job_id` 파티션·
+`FOR UPDATE SKIP LOCKED`·부분 인덱스·문장 단위 트리거 집계(V3)라 H2로는 검증되지 않는다(H2 의존은 뺐다).
+`application-test.yml`의 `jdbc:tc:` URL이 JVM 하나에 컨테이너 하나를 띄우고, 각 테스트는 `@BeforeEach`에서
+`TestLedger.reset(jdbc)`로 비운다. 대용량(`@Tag("scale")` — 100만 행 원장, 50만 페이지 발견, 5GB 스트림)은
+기본 `test`에서 빠지고 `.\gradlew.bat scaleTest --no-daemon`으로 돈다.
+
+## 원장 규칙 (W1, 2TB 규모)
+
+- 항목·첨부(blob)·이슈·파트·아카이브 색인은 `job_id` LIST 파티션이다. 파티션은 잡 INSERT 트리거가 만든다.
+  직접 SQL을 쓰면 **WHERE에 job_id를 넣는다**.
+- 점유·결과 반영·하트비트는 `MigrationLedger`의 네이티브 SQL(SKIP LOCKED 배치 claim, `claim_token` 펜싱)이다.
+  잡 행을 잠그지 않는다. 진행 집계(`migration_job_counter`)는 테이블 트리거가 같은 트랜잭션에서 맞추므로
+  따로 세지 않는다 — 상태 API·잡 마감은 집계만 읽는다(GROUP BY 금지).
+- 속도 제한(429·503)·부모 대기는 `MigrationStageException.throttled/deferred` — 시도 횟수를 소모하지 않는다.
+- 단계 산출물은 스테이징 볼륨의 gzip 파일(`MigrationPayloadStore`), DB에는 참조만.
+- 원본 자격증명은 `MIGRATION_SECRET_KEY`로 암호화된다. 키가 없으면 토큰이 필요한 잡을 만들 수 없다(평문 폴백 없음).
+- 공급자 확장 지점(발견기·handler·blob)은 `_workspace/migration-2tb/30_backend_contract.md` "E-1 엔진 내부 확장 지점".

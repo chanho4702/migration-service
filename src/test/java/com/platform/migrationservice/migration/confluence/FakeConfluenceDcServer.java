@@ -34,10 +34,105 @@ public class FakeConfluenceDcServer {
     public FakeConfluenceDcServer() throws IOException {
         seed();
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext("/rest/api/space/", this::handleSpace);
-        server.createContext("/rest/api/content", this::handleContent);
-        server.createContext("/download/attachments/", this::handleDownload);
+        server.createContext("/rest/api/space/", guarded(this::handleSpace));
+        server.createContext("/rest/api/content", guarded(this::handleContent));
+        server.createContext("/download/attachments/", guarded(this::handleDownload));
         server.start();
+    }
+
+    // -- 장애 주입(W1: 속도 제한·발견 중단) -----------------------------------
+
+    private final java.util.concurrent.atomic.AtomicInteger requests = new java.util.concurrent.atomic.AtomicInteger();
+    private final java.util.concurrent.atomic.AtomicInteger throttled = new java.util.concurrent.atomic.AtomicInteger();
+    private final List<Integer> listStarts = java.util.Collections.synchronizedList(new ArrayList<>());
+    private final List<Long> requestTimes = java.util.Collections.synchronizedList(new ArrayList<>());
+    private volatile double throttleProbability;
+    private volatile int retryAfterSeconds = 1;
+    private volatile java.util.Random throttleRandom = new java.util.Random(0);
+    private volatile int failListAtRequest = -1;
+    private final java.util.concurrent.atomic.AtomicInteger listRequests = new java.util.concurrent.atomic.AtomicInteger();
+
+    /** 모든 요청의 p 비율에 429 + Retry-After를 준다(시드 고정). */
+    public void throttleRandomly(double probability, int retryAfterSeconds, long seed) {
+        this.throttleProbability = probability;
+        this.retryAfterSeconds = retryAfterSeconds;
+        this.throttleRandom = new java.util.Random(seed);
+    }
+
+    /** 페이지 목록 요청의 n번째(0부터)에서 500을 한 번 준다 — 발견 중단을 흉내 낸다. */
+    public void failListRequestOnce(int index) {
+        this.failListAtRequest = index;
+        this.listRequests.set(0);
+    }
+
+    public int requestCount() {
+        return requests.get();
+    }
+
+    public int throttledCount() {
+        return throttled.get();
+    }
+
+    /** 페이지 목록 요청이 받은 start 값들(발견 재개가 체크포인트부터인지 본다). */
+    public List<Integer> listStarts() {
+        return List.copyOf(listStarts);
+    }
+
+    /** 성공 응답을 보낸 시각(나노). 관측 요청률 계산용. */
+    public List<Long> requestTimes() {
+        return List.copyOf(requestTimes);
+    }
+
+    public void resetCounters() {
+        requests.set(0);
+        throttled.set(0);
+        listStarts.clear();
+        requestTimes.clear();
+    }
+
+    /** 평평한 페이지 n개를 생성형으로 채운다(id 1000000부터, 50개마다 앞 페이지가 부모). */
+    public void seedGenerated(int count) {
+        rows.clear();
+        for (int i = 0; i < count; i++) {
+            String id = String.valueOf(1_000_000 + i);
+            String parent = i % 50 == 0 ? null : String.valueOf(1_000_000 + (i / 50) * 50);
+            rows.put(id, new PageRow(id, "생성 문서 " + i, parent, "<p>본문 " + i + "</p>", 1, List.of(), List.of(),
+                    FakeRestrictions.none(), "page", List.of(), List.of()));
+        }
+    }
+
+    private com.sun.net.httpserver.HttpHandler guarded(com.sun.net.httpserver.HttpHandler delegate) {
+        return exchange -> {
+            requests.incrementAndGet();
+            String path = exchange.getRequestURI().getPath();
+            Map<String, String> listQuery = path.equals("/rest/api/content")
+                    ? queryOf(exchange.getRequestURI().getRawQuery()) : Map.of();
+            // 페이지 목록 묶음 요청만 센다(연결 확인의 limit=1 조회는 start가 없다).
+            if (listQuery.containsKey("start") && "page".equals(listQuery.getOrDefault("type", "page"))) {
+                int index = listRequests.getAndIncrement();
+                listStarts.add(Integer.parseInt(listQuery.get("start")));
+                if (index == failListAtRequest) {
+                    failListAtRequest = -1;
+                    respond(exchange, 500, "{}");
+                    return;
+                }
+            }
+            double p = throttleProbability;
+            if (p > 0) {
+                boolean hit;
+                synchronized (this) {
+                    hit = throttleRandom.nextDouble() < p;
+                }
+                if (hit) {
+                    throttled.incrementAndGet();
+                    exchange.getResponseHeaders().add("Retry-After", String.valueOf(retryAfterSeconds));
+                    respond(exchange, 429, "{}");
+                    return;
+                }
+            }
+            requestTimes.add(System.nanoTime());
+            delegate.handle(exchange);
+        };
     }
 
     public String baseUrl() {
