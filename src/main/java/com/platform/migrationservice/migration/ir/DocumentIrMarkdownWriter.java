@@ -89,6 +89,17 @@ public class DocumentIrMarkdownWriter {
      */
     private static final int MAX_HEADING_LEVEL = 3;
 
+    /** IR 표시 힌트(`attrs.display`) — 스키마의 블록 종류를 늘리지 않고 우리 지시자로 승격할 자리. */
+    public static final String DISPLAY_BOOKMARK = "bookmark";
+    public static final String DISPLAY_MATH = "math";
+    public static final String DISPLAY_PROPERTIES = "properties";
+
+    /** panel variant `expand` = 토글(`:::details`). 컨플루언스 expand 매크로·노션 toggle이 여기로 온다. */
+    public static final String PANEL_EXPAND = "expand";
+
+    /** wiki-front `lib/remarkStatus.ts`의 STATUS_APPEARANCES. 밖의 값은 배지가 아니라 글자로 남긴다. */
+    public static final Set<String> STATUS_APPEARANCES = Set.of("neutral", "info", "success", "warning", "danger");
+
     public DocumentIrMarkdownResult write(JsonNode document, DocumentIrMarkdownContext context) {
         if (document == null || !document.isObject()) {
             throw new IllegalArgumentException("documentIr is required");
@@ -134,16 +145,16 @@ public class DocumentIrMarkdownWriter {
         private String block(JsonNode node) {
             String type = node.path("type").asText("");
             return switch (type) {
-                case "paragraph" -> inline(node.path("content"), true);
+                case "paragraph" -> paragraph(node);
                 case "heading" -> heading(node);
                 case "blockquote" -> quote(String.join("\n\n", blocks(node.path("content"))));
                 case "codeBlock" -> codeBlock(node);
                 case "bulletList" -> list(node, false);
                 case "orderedList" -> list(node, true);
                 case "taskList" -> taskList(node);
-                case "table" -> table(node);
+                case "table" -> isProperties(node) ? properties(node) : table(node);
                 case "horizontalRule" -> "---";
-                case "panel" -> panel(node);
+                case "panel" -> isDetails(node) ? details(node) : panel(node);
                 case "columns" -> columns(node);
                 case "image" -> image(node);
                 case "attachment" -> attachment(node);
@@ -152,6 +163,62 @@ public class DocumentIrMarkdownWriter {
                 // 문단 하나로 취급한다 — 타입을 모른다고 내용을 버리지 않는다.
                 default -> inline(singleton(node), true);
             };
+        }
+
+        /**
+         * 문단. 표시 힌트(`attrs.display`)가 있으면 우리 지시자로 승격한다 — 노션 북마크는
+         * `::bookmark{}`(editor/extensions/bookmarkCard.ts), 블록 수식은 한 줄 `$$ … $$`
+         * (macroBlock.test.ts "블록 수식" 케이스가 왕복 고정점). 힌트 값이 지시자로 못 쓰는 꼴이면
+         * 평범한 문단으로 남긴다 — 내용(링크 텍스트·수식 원문)은 그 문단 안에 이미 있다.
+         */
+        private String paragraph(JsonNode node) {
+            String display = node.path("attrs").path("display").asText("");
+            if (DISPLAY_BOOKMARK.equals(display)) {
+                String url = sanitizeDirectiveAttr(node.path("attrs").path("url").asText(""));
+                if (isSafeHttpUrl(url)) {
+                    String title = sanitizeDirectiveAttr(node.path("attrs").path("title").asText(""));
+                    return "::bookmark{url=\"" + url + "\" title=\"" + title + "\"}";
+                }
+            }
+            if (DISPLAY_MATH.equals(display)) {
+                String expression = mathExpression(node);
+                if (!expression.isBlank()) {
+                    return "$$ " + expression + " $$";
+                }
+            }
+            return inline(node.path("content"), true);
+        }
+
+        /**
+         * 토글 — `:::details[제목]`(editor/extensions/details.ts). 제목의 대괄호·줄바꿈은 지시자를
+         * 깨므로 프론트 `sanitizeSummary`와 같은 규칙으로 지운다.
+         */
+        private String details(JsonNode node) {
+            String marker = ":".repeat(3 + containerDepth(node));
+            String summary = node.path("attrs").path("title").asText("")
+                    .replaceAll("[\\[\\]]", "").replaceAll("\\s*\\n\\s*", " ").trim();
+            StringBuilder out = new StringBuilder(marker).append("details");
+            if (!summary.isEmpty()) {
+                out.append('[').append(summary).append(']');
+            }
+            String body = String.join("\n\n", blocks(node.path("content")));
+            if (!body.isEmpty()) {
+                out.append('\n').append(body);
+            }
+            return out.append('\n').append(marker).toString();
+        }
+
+        /**
+         * 페이지 속성 — `:::properties` / 빈 줄 / 2열 표 / 빈 줄 / `:::`(macroBlock.test.ts의 왕복
+         * 고정점, wiki-front `lib/properties.ts`가 첫 블록을 속성 보고서로 읽는다).
+         */
+        private String properties(JsonNode node) {
+            String table = table(node);
+            if (table.isEmpty()) {
+                return "";
+            }
+            String marker = ":".repeat(3 + containerDepth(node));
+            return marker + "properties\n\n" + table + "\n\n" + marker;
         }
 
         private String heading(JsonNode node) {
@@ -276,18 +343,45 @@ public class DocumentIrMarkdownWriter {
             return out.append('\n').append(outer).toString();
         }
 
-        /** 컨테이너 마커는 안쪽이 짧아야 중첩이 성립한다 — 안쪽 층수만큼 바깥을 길게 만든다. */
+        /**
+         * 컨테이너 마커는 안쪽이 짧아야 중첩이 성립한다 — 안쪽 층수만큼 바깥을 길게 만든다.
+         * `:::` 계열 컨테이너(컬럼·열·토글·속성)가 모두 한 층으로 센다(details.test.ts의 중첩 케이스).
+         */
         private int containerDepth(JsonNode node) {
             int deepest = 0;
             for (JsonNode child : node.path("content")) {
-                String type = child.path("type").asText("");
                 int depth = containerDepth(child);
-                if ("columns".equals(type) || "column".equals(type)) {
+                if (isContainer(child)) {
                     depth += 1;
                 }
                 deepest = Math.max(deepest, depth);
             }
             return deepest;
+        }
+
+        private static boolean isContainer(JsonNode node) {
+            String type = node.path("type").asText("");
+            return "columns".equals(type) || "column".equals(type) || isDetails(node) || isProperties(node);
+        }
+
+        private static boolean isDetails(JsonNode node) {
+            return "panel".equals(node.path("type").asText(""))
+                    && PANEL_EXPAND.equals(node.path("attrs").path("variant").asText("").toLowerCase(Locale.ROOT));
+        }
+
+        private static boolean isProperties(JsonNode node) {
+            return "table".equals(node.path("type").asText(""))
+                    && DISPLAY_PROPERTIES.equals(node.path("attrs").path("display").asText(""));
+        }
+
+        private String mathExpression(JsonNode node) {
+            StringBuilder body = new StringBuilder();
+            if (node.has("text")) {
+                body.append(node.path("text").asText(""));
+            }
+            collectPlainText(node.path("content"), body);
+            // 한 줄 `$$ … $$`가 고정점이라 줄바꿈은 공백으로 눕힌다(LaTeX에서 줄바꿈은 공백과 같다).
+            return body.toString().replace("$$", "").replaceAll("\\s+", " ").trim();
         }
 
         private String image(JsonNode node) {
@@ -475,6 +569,23 @@ public class DocumentIrMarkdownWriter {
             String text = node.path("text").asText("");
             if (text.isEmpty()) {
                 return "";
+            }
+            JsonNode attrs = node.path("attrs");
+            if (DISPLAY_MATH.equals(attrs.path("display").asText(""))) {
+                // 인라인 수식 — 문장 속 `$$ x $$`는 문단으로 남고 보기 경로가 인라인 수식으로 그린다
+                // (macroBlock.test.ts "인라인 $$ x $$ 수식"). 이스케이프하면 수식이 깨진다.
+                String expression = mathExpression(node);
+                if (!expression.isBlank()) {
+                    return "$$ " + expression + " $$";
+                }
+            }
+            String appearance = attrs.path("statusAppearance").asText("");
+            if (STATUS_APPEARANCES.contains(appearance)) {
+                // `:status[텍스트]{.appearance}` — statusLozenge.ts의 serializeStatus와 같은 정리 규칙.
+                String label = text.replaceAll("[\\[\\]\\\\\\n]", "").trim();
+                if (!label.isEmpty()) {
+                    return ":status[" + label + "]{." + appearance + "}";
+                }
             }
             boolean code = hasMark(node, "code");
             String out = code ? "`" + text + "`" : escape(text, lineStart);
@@ -689,6 +800,16 @@ public class DocumentIrMarkdownWriter {
         // 줄 첫 글자가 블록 문법으로 읽히면 문단이 목록·제목으로 둔갑한다.
         escaped = escaped.replaceFirst("^([#\\-*+>])", "\\\\$1");
         return escaped.replaceFirst("^(\\s*)(\\d+)\\.", "$1$2\\\\.");
+    }
+
+    /** bookmarkCard.ts의 sanitizeBookmarkAttr — `"`·중괄호·줄바꿈은 속성 문법을 깨뜨린다. */
+    static String sanitizeDirectiveAttr(String value) {
+        return value == null ? "" : value.replaceAll("[\"{}\\n\\r]", "").trim();
+    }
+
+    static boolean isSafeHttpUrl(String url) {
+        String lower = url.toLowerCase(Locale.ROOT);
+        return (lower.startsWith("https://") || lower.startsWith("http://")) && !lower.contains(" ");
     }
 
     /** 링크 라벨 안에서는 대괄호만 문제가 된다 — 나머지 문법은 라벨 안에서도 그대로 산다. */

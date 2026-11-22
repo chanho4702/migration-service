@@ -59,6 +59,8 @@ dependencies {
     implementation 'org.flywaydb:flyway-database-postgresql'
     implementation "io.grpc:grpc-netty-shaded:${grpcVersion}"
     implementation 'com.github.ben-manes.caffeine:caffeine'
+    // 노션 HTML 내보내기 파서(W7, 결정 D-09) — MIT. 구문 트리만 쓰고 네트워크 로드(Jsoup.connect)는 쓰지 않는다.
+    implementation 'org.jsoup:jsoup:1.21.2'
     runtimeOnly 'org.postgresql:postgresql'
     compileOnly 'org.projectlombok:lombok:1.18.46'
     annotationProcessor 'org.projectlombok:lombok:1.18.46'

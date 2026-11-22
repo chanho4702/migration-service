@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.platform.migrationservice.migration.ir.DocumentIrMarkdownWriter;
 import com.platform.migrationservice.migration.ir.DocumentIrValidator;
 import com.platform.migrationservice.migration.model.MigrationIssueSeverity;
 import com.platform.migrationservice.migration.model.MigrationObjectMapping;
@@ -89,6 +90,10 @@ public final class NotionPageSnapshotNormalizer {
         requireObject(childResponses, "/blockChildren");
         Context context = new Context(request, childResponses);
         ArrayNode rootContent = normalizeChildren(context, pageId, 0);
+        ObjectNode properties = propertiesTable(context, page);
+        if (properties != null) {
+            rootContent.insert(0, properties);
+        }
 
         ObjectNode document = objectMapper.createObjectNode();
         document.put("schemaVersion", 1);
@@ -149,6 +154,18 @@ public final class NotionPageSnapshotNormalizer {
                     index = end;
                     continue;
                 }
+                if ("synced_block".equals(type)) {
+                    // 동기화 블록은 정적 사본으로 옮긴다(원본 추적은 이번 범위 밖 — 기획 §B 제외 목록)
+                    normalized.addAll(childrenIfPresent(context, current, depth));
+                    context.issue(MigrationIssueSeverity.INFO, "NOTION_SYNCED_BLOCK_COPIED", current.path());
+                    index += 1;
+                    continue;
+                }
+                if ("table_of_contents".equals(type) || "breadcrumb".equals(type)) {
+                    context.issue(MigrationIssueSeverity.INFO, "NOTION_NAVIGATION_BLOCK_DROPPED", current.path());
+                    index += 1;
+                    continue;
+                }
                 normalized.add(normalizeBlock(context, current, depth));
                 index += 1;
             }
@@ -205,7 +222,10 @@ public final class NotionPageSnapshotNormalizer {
                 if (context.blockCount > MAX_BLOCKS) {
                     throw failure(INVALID_SNAPSHOT, blockPath);
                 }
-                if (hasChildren.booleanValue() && !context.childResponses.has(block.get("id").textValue())) {
+                boolean separatePage = "child_page".equals(block.get("type").textValue())
+                        || "child_database".equals(block.get("type").textValue());
+                if (hasChildren.booleanValue() && !separatePage
+                        && !context.childResponses.has(block.get("id").textValue())) {
                     throw failure(MISSING_BLOCK_CHILDREN, childrenPath(block.get("id").textValue()));
                 }
                 blocks.add(new BlockAtPath(block, blockPath));
@@ -224,16 +244,20 @@ public final class NotionPageSnapshotNormalizer {
             case "heading_2" -> heading(context, current, 2, depth);
             case "heading_3" -> heading(context, current, 3, depth);
             case "heading_4" -> heading(context, current, 4, depth);
+            case "bookmark", "embed", "link_preview" -> bookmark(context, current);
+            case "equation" -> equation(current);
+            case "table" -> table(context, current, depth);
+            case "child_database" -> childDatabase(current);
             case "quote" -> richTextContainer(context, current, "blockquote", depth);
             case "code" -> codeBlock(context, current, depth);
             case "divider" -> simpleBlock(id, "horizontalRule");
             case "callout" -> panel(context, current, "callout", depth);
-            case "toggle" -> panel(context, current, "expand", depth);
+            case "toggle" -> toggle(context, current, depth);
             case "column_list" -> childrenOnlyContainer(context, current, "columns", depth);
             case "column" -> childrenOnlyContainer(context, current, "column", depth);
             case "child_page" -> childPage(current);
             case "link_to_page" -> linkToPage(context, current);
-            case "image", "file", "pdf" -> media(context, current, type);
+            case "image", "file", "pdf", "video", "audio" -> media(context, current, type);
             default -> opaque(context, current, "NOTION_UNSUPPORTED_BLOCK", MigrationIssueSeverity.WARNING);
         };
     }
@@ -249,6 +273,10 @@ public final class NotionPageSnapshotNormalizer {
     }
 
     private ObjectNode heading(Context context, BlockAtPath current, int level, int depth) {
+        if (current.block().path("has_children").asBoolean(false)) {
+            // 토글 제목(is_toggleable) — 제목 아래 내용이 접힌다. 우리 문법으로는 제목 달린 토글이다.
+            return toggle(context, current, depth);
+        }
         ObjectNode result = richTextContainer(context, current, "heading", depth);
         result.putObject("attrs").put("level", level);
         return result;
@@ -293,7 +321,7 @@ public final class NotionPageSnapshotNormalizer {
         ObjectNode result = simpleBlock(id, "pageLink");
         ObjectNode attrs = result.putObject("attrs");
         attrs.put("label", requireText(blockBody(current).get("title"), current.path() + "/child_page/title"));
-        attrs.putObject("target").put("externalObjectId", id);
+        attrs.putObject("target").put("href", NotionPageReference.tempTarget(id));
         return result;
     }
 
@@ -306,12 +334,23 @@ public final class NotionPageSnapshotNormalizer {
         }
         ObjectNode result = simpleBlock(current.block().get("id").textValue(), "pageLink");
         ObjectNode attrs = result.putObject("attrs");
-        attrs.putObject("target").put("externalObjectId", externalId.textValue());
+        attrs.put("label", externalId.textValue());
+        attrs.putObject("target").put("href", NotionPageReference.tempTarget(externalId.textValue()));
         return result;
     }
 
     private ObjectNode media(Context context, BlockAtPath current, String sourceType) {
         String blockId = current.block().get("id").textValue();
+        JsonNode mediaBody = blockBody(current);
+        if ("external".equals(mediaBody.path("type").asText(""))) {
+            // 외부 URL 파일은 받지 않는다(SSRF·라이선스) — 링크로 남긴다.
+            String url = mediaBody.path("external").path("url").asText("");
+            if (isSafeHref(url)) {
+                context.issue(MigrationIssueSeverity.WARNING, "NOTION_EXTERNAL_MEDIA_LINKED", current.path());
+                String caption = plainText(mediaBody.path("caption"));
+                return linkParagraph(blockId, url, caption.isBlank() ? url : caption);
+            }
+        }
         ResolvedMigrationAsset asset = context.request.resolvedAssetsByBlockId().get(blockId);
         if (asset == null) {
             return opaque(context, current, "NOTION_MEDIA_NOT_COPIED", MigrationIssueSeverity.ERROR);
@@ -392,9 +431,12 @@ public final class NotionPageSnapshotNormalizer {
     private ArrayNode richText(Context context, BlockAtPath current, String bodyType) {
         JsonNode richText = blockBody(current).get("rich_text");
         String path = current.path() + "/" + pointerSegment(bodyType) + "/rich_text";
+        return richTextArray(context, richText, path, current.block().get("id").textValue());
+    }
+
+    private ArrayNode richTextArray(Context context, JsonNode richText, String path, String blockId) {
         requireArray(richText, path);
         ArrayNode content = objectMapper.createArrayNode();
-        String blockId = current.block().get("id").textValue();
         for (int index = 0; index < richText.size(); index++) {
             JsonNode segment = richText.get(index);
             String segmentPath = path + "/" + index;
@@ -411,7 +453,10 @@ public final class NotionPageSnapshotNormalizer {
             if (!marks.isEmpty()) {
                 text.set("marks", marks);
             }
-            if (!"text".equals(segmentType)) {
+            if ("equation".equals(segmentType)) {
+                text.put("text", segment.path("equation").path("expression").asText(text.path("text").asText("")));
+                text.putObject("attrs").put("display", DocumentIrMarkdownWriter.DISPLAY_MATH);
+            } else if (!"text".equals(segmentType)) {
                 text.putObject("attrs").put("sourceRichTextType", segmentType);
                 context.issue(MigrationIssueSeverity.WARNING, "NOTION_RICH_TEXT_FALLBACK", segmentPath);
             }
@@ -506,6 +551,162 @@ public final class NotionPageSnapshotNormalizer {
             return segment.path("equation").path("expression").textValue();
         }
         return "";
+    }
+
+    /** 토글 → panel variant=expand(`:::details[제목]`). 제목은 원문 글자, 내용은 자식 블록이다. */
+    private ObjectNode toggle(Context context, BlockAtPath current, int depth) {
+        String id = current.block().get("id").textValue();
+        ObjectNode result = simpleBlock(id, "panel");
+        ObjectNode attrs = result.putObject("attrs");
+        attrs.put("variant", DocumentIrMarkdownWriter.PANEL_EXPAND);
+        attrs.put("title", plainText(blockBody(current).path("rich_text")));
+        result.set("content", childrenIfPresent(context, current, depth));
+        return result;
+    }
+
+    /** 북마크·임베드·링크 미리보기 → `::bookmark{}`로 승격되는 문단. */
+    private ObjectNode bookmark(Context context, BlockAtPath current) {
+        JsonNode body = blockBody(current);
+        String url = body.path("url").asText("");
+        if (!isSafeHref(url) || url.toLowerCase(Locale.ROOT).startsWith("mailto:")) {
+            return opaque(context, current, "NOTION_EMBED_UNSUPPORTED", MigrationIssueSeverity.WARNING);
+        }
+        String caption = plainText(body.path("caption"));
+        ObjectNode paragraph = linkParagraph(current.block().get("id").textValue(), url,
+                caption.isBlank() ? url : caption);
+        ObjectNode attrs = paragraph.putObject("attrs");
+        attrs.put("display", DocumentIrMarkdownWriter.DISPLAY_BOOKMARK);
+        attrs.put("url", url);
+        attrs.put("title", caption);
+        return paragraph;
+    }
+
+    private ObjectNode linkParagraph(String blockId, String url, String label) {
+        ObjectNode paragraph = simpleBlock(blockId, "paragraph");
+        ObjectNode text = simpleBlock(blockId + ":text:0", "text");
+        text.put("text", label);
+        text.putArray("marks").addObject().put("type", "link").putObject("attrs").put("href", url);
+        paragraph.putArray("content").add(text);
+        return paragraph;
+    }
+
+    /** 블록 수식 → 한 줄 `$$ … $$`(display=math). */
+    private ObjectNode equation(BlockAtPath current) {
+        String id = current.block().get("id").textValue();
+        ObjectNode paragraph = simpleBlock(id, "paragraph");
+        paragraph.putObject("attrs").put("display", DocumentIrMarkdownWriter.DISPLAY_MATH);
+        ObjectNode text = simpleBlock(id + ":text:0", "text");
+        text.put("text", blockBody(current).path("expression").asText(""));
+        paragraph.putArray("content").add(text);
+        return paragraph;
+    }
+
+    /** 단순 표(table + table_row 자식) → GFM 표. 머리 행·머리 열 설정을 tableHeader로 옮긴다. */
+    private ObjectNode table(Context context, BlockAtPath current, int depth) {
+        JsonNode body = blockBody(current);
+        boolean columnHeader = body.path("has_column_header").asBoolean(false);
+        boolean rowHeader = body.path("has_row_header").asBoolean(false);
+        String id = current.block().get("id").textValue();
+        ObjectNode table = simpleBlock(id, "table");
+        ArrayNode rows = table.putArray("content");
+        if (!current.block().path("has_children").asBoolean(false)) {
+            return table;
+        }
+        List<BlockAtPath> children = childBlocks(context, id);
+        for (int r = 0; r < children.size(); r++) {
+            BlockAtPath rowBlock = children.get(r);
+            if (!"table_row".equals(blockType(rowBlock))) {
+                context.issue(MigrationIssueSeverity.WARNING, "NOTION_TABLE_ROW_UNEXPECTED", rowBlock.path());
+                continue;
+            }
+            String rowId = rowBlock.block().get("id").textValue();
+            ObjectNode row = simpleBlock(rowId, "tableRow");
+            ArrayNode cells = row.putArray("content");
+            JsonNode sourceCells = blockBody(rowBlock).path("cells");
+            for (int c = 0; c < sourceCells.size(); c++) {
+                boolean header = (columnHeader && r == 0) || (rowHeader && c == 0);
+                ObjectNode cell = simpleBlock(rowId + ":cell:" + c, header ? "tableHeader" : "tableCell");
+                ObjectNode paragraph = simpleBlock(rowId + ":cell:" + c + ":p", "paragraph");
+                paragraph.set("content", richTextArray(context, sourceCells.get(c),
+                        rowBlock.path() + "/table_row/cells/" + c, rowId + ":cell:" + c));
+                cell.putArray("content").add(paragraph);
+                cells.add(cell);
+            }
+            rows.add(row);
+        }
+        return table;
+    }
+
+    private ObjectNode childDatabase(BlockAtPath current) {
+        String id = current.block().get("id").textValue();
+        ObjectNode result = simpleBlock(id, "pageLink");
+        ObjectNode attrs = result.putObject("attrs");
+        attrs.put("label", blockBody(current).path("title").asText(id));
+        attrs.putObject("target").put("href", NotionPageReference.tempTarget(id));
+        return result;
+    }
+
+    /**
+     * 데이터베이스 행 페이지의 속성 → `:::properties` 2열 표(제목 속성 제외). 값이 모두 비면 없다.
+     */
+    private ObjectNode propertiesTable(Context context, JsonNode page) {
+        JsonNode properties = page.path("properties");
+        if (!properties.isObject() || properties.size() <= 1) {
+            return null;
+        }
+        String pageId = page.path("id").asText();
+        int[] counter = {0};
+        NotionPropertyValues values = new NotionPropertyValues(objectMapper,
+                () -> pageId + ":prop:" + (counter[0]++));
+        ObjectNode table = simpleBlock(pageId + ":properties", "table");
+        table.putObject("attrs").put("display", DocumentIrMarkdownWriter.DISPLAY_PROPERTIES);
+        ArrayNode rows = table.putArray("content");
+        rows.add(propertyRow(pageId + ":properties:head", "tableHeader", "속성", textArray(pageId + ":properties:head:value", "값")));
+        Iterator<Map.Entry<String, JsonNode>> fields = properties.fields();
+        int filled = 0;
+        int index = 0;
+        while (fields.hasNext()) {
+            Map.Entry<String, JsonNode> field = fields.next();
+            JsonNode property = field.getValue();
+            if ("title".equals(property.path("type").asText())) {
+                continue;
+            }
+            ArrayNode inline = values.inline(property);
+            if (inline.isEmpty()) {
+                continue;
+            }
+            if ("relation".equals(property.path("type").asText()) && property.path("has_more").asBoolean(false)) {
+                context.issue(MigrationIssueSeverity.WARNING, "NOTION_PROPERTY_TRUNCATED",
+                        "/page/properties/" + pointerSegment(field.getKey()));
+            }
+            rows.add(propertyRow(pageId + ":properties:" + (index++), "tableCell", field.getKey(), inline));
+            filled++;
+        }
+        return filled == 0 ? null : table;
+    }
+
+    private ObjectNode propertyRow(String id, String cellType, String key, ArrayNode value) {
+        ObjectNode row = simpleBlock(id, "tableRow");
+        ArrayNode cells = row.putArray("content");
+        ObjectNode keyCell = simpleBlock(id + ":k", cellType);
+        ObjectNode keyParagraph = simpleBlock(id + ":k:p", "paragraph");
+        keyParagraph.set("content", textArray(id + ":k:t", key));
+        keyCell.putArray("content").add(keyParagraph);
+        ObjectNode valueCell = simpleBlock(id + ":v", cellType);
+        ObjectNode valueParagraph = simpleBlock(id + ":v:p", "paragraph");
+        valueParagraph.set("content", value);
+        valueCell.putArray("content").add(valueParagraph);
+        cells.add(keyCell);
+        cells.add(valueCell);
+        return row;
+    }
+
+    private ArrayNode textArray(String id, String value) {
+        ArrayNode array = objectMapper.createArrayNode();
+        ObjectNode text = simpleBlock(id, "text");
+        text.put("text", value);
+        array.add(text);
+        return array;
     }
 
     private void appendChildren(Context context, BlockAtPath current, ArrayNode target, int depth) {

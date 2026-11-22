@@ -4,7 +4,7 @@
 각 라이브러리의 저작권 고지·NOTICE·라이선스 전문은 해당 jar의 `META-INF/`와 아래 프로젝트 URL에 있다.
 
 - 생성: `infra-settings/scripts/notices/New-BackendNotices.ps1` (기준 build.gradle sha256 6591c908b44d, 서브프로젝트: (단일))
-- 라이브러리 수: 182
+- 라이브러리 수: 183 (jsoup 1.21.2 수동 추가 — WIKI-2 W7, 다음 생성 스크립트 실행 때 정합 확인)
 - 컨테이너 베이스 이미지(eclipse-temurin, GPL-2.0 with Classpath Exception)와 플랫폼이 함께 띄우는 이미지 목록은 `infra-settings/THIRD-PARTY-NOTICES.md`.
 - 상표: Jira, Confluence, Atlassian은 Atlassian Pty Ltd의 상표이며 본 제품은 Atlassian과 무관합니다.
 
@@ -28,7 +28,7 @@
 | EPL-2.0 OR LGPL | 2 |
 | GPL-2.0-with-classpath-exception | 1 |
 | Indiana University Extreme! Lab Software License | 1 |
-| MIT | 5 |
+| MIT | 6 |
 | MIT (플랫폼 자체 모듈) | 2 |
 | MIT (Bouncy Castle) | 1 |
 | Public Domain / CC0 | 2 |
@@ -271,6 +271,7 @@
 |---|---|---|
 | org.checkerframework:checker-qual | 3.52.0 | https://checkerframework.org/ |
 | org.codehaus.mojo:animal-sniffer-annotations | 1.24 | https://www.mojohaus.org/animal-sniffer |
+| org.jsoup:jsoup | 1.21.2 | https://jsoup.org/ |
 | org.reactivestreams:reactive-streams | 1.0.4 | http://www.reactive-streams.org/ |
 | org.slf4j:jul-to-slf4j | 2.0.17 | http://www.slf4j.org |
 | org.slf4j:slf4j-api | 2.0.17 | http://www.slf4j.org |
