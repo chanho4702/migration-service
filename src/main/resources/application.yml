@@ -16,8 +16,10 @@ spring:
     username: ${MIGRATION_DB_USERNAME:keycloak}
     password: ${MIGRATION_DB_PASSWORD:keycloak}
     hikari:
-      # 워커 풀 합(메타 16 + 바이트 8 + 쓰기 8) + 정비·API 8 (S-21). 풀을 키우면 이 값도 같이 올린다.
-      maximum-pool-size: ${MIGRATION_DB_POOL_SIZE:40}
+      # 워커 풀 합 + 정비·API 8 (S-21). 기본 풀(4+2+4)이면 18로 충분하다. 2TB 튜닝(16/8/8)이면 40으로 올린다.
+      # 유휴 커넥션은 4개만 붙잡는다 — 공유 PostgreSQL(max_connections 300)을 다른 서비스와 나눠 쓴다.
+      maximum-pool-size: ${MIGRATION_DB_POOL_SIZE:18}
+      minimum-idle: ${MIGRATION_DB_POOL_MIN_IDLE:4}
   jpa:
     hibernate:
       ddl-auto: validate
@@ -91,9 +93,10 @@ platform:
       # lease는 하트비트(lease/3)가 연장한다 — 노드가 죽었을 때 회수까지 걸리는 시간이다.
       lease: ${MIGRATION_WORKER_LEASE:PT2M}
       max-attempts: ${MIGRATION_WORKER_MAX_ATTEMPTS:8}
-      meta-threads: ${MIGRATION_WORKER_META_THREADS:16}
-      bytes-threads: ${MIGRATION_WORKER_BYTES_THREADS:8}
-      write-threads: ${MIGRATION_WORKER_WRITE_THREADS:8}
+      # 기본값은 지금 컨테이너(448m)에서 안전한 크기다. 2TB 기준 노드(엔진 2g)는 16/8/8 + DB 풀 40(런북).
+      meta-threads: ${MIGRATION_WORKER_META_THREADS:4}
+      bytes-threads: ${MIGRATION_WORKER_BYTES_THREADS:2}
+      write-threads: ${MIGRATION_WORKER_WRITE_THREADS:4}
 
 # Actuator — 내부망 전용. 게이트웨이 관리자 대시보드(/api/platform/health)가 20초 캐시로 프로브한다.
 # health·info·prometheus만 노출하고(SecurityConfig에서 이 셋만 permitAll — prometheus는 Alloy가 도커 내부망에서

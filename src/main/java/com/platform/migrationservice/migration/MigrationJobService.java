@@ -358,7 +358,8 @@ public class MigrationJobService {
                 new MigrationJobCounts(statusCounts(snapshot), stageCounts(snapshot)),
                 issues.findByJobIdAndItemIdIsNullOrderByIdAsc(jobId).stream()
                         .map(MigrationJobIssueResponse::from)
-                        .toList());
+                        .toList())
+                .withOptions(MigrationJobOptions.parse(job.getOptionsJson()));
     }
 
     /**

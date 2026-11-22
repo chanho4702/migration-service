@@ -343,7 +343,7 @@ SELECT migration_ensure_job_partitions(id) FROM migration_job;
 -- ---------------------------------------------------------------------------------------------
 -- 7. 진행 집계 — 상태 전이와 같은 트랜잭션(문장 단위 트리거)
 -- ---------------------------------------------------------------------------------------------
--- shard는 커넥션(백엔드 pid)으로 나눈다. 동시 워커 수십 개가 한 행을 두고 줄 서지 않게 하는 최소 장치다.
+-- shard는 커넥션(백엔드 pid % 32)으로 나눈다. 동시 워커 수십 개가 한 행을 두고 줄 서지 않게 하는 최소 장치다.
 -- 읽을 때는 shard를 합친다. 한 shard 행의 n은 음수가 될 수 있다(다른 커넥션이 넣은 것을 이 커넥션이 뺐을 때).
 CREATE TABLE migration_job_counter (
     job_id  BIGINT      NOT NULL REFERENCES migration_job (id) ON DELETE CASCADE,
@@ -363,7 +363,7 @@ BEGIN
     -- 키 순서로 정렬해 넣는다 — 한 트랜잭션이 여러 행을 건드릴 때 잠금 순서를 고정해 교착을 막는다.
     INSERT INTO migration_job_counter AS c (job_id, kind, stage, status, shard, n, bytes)
     SELECT (d->>'job_id')::BIGINT, p_kind, d->>'stage', d->>'status',
-           (pg_backend_pid() % 8)::SMALLINT, (d->>'n')::BIGINT, (d->>'bytes')::BIGINT
+           (pg_backend_pid() % 32)::SMALLINT, (d->>'n')::BIGINT, (d->>'bytes')::BIGINT
       FROM jsonb_array_elements(p_deltas) d
      ORDER BY 1, 3, 4
     ON CONFLICT (job_id, kind, stage, status, shard)
@@ -380,12 +380,12 @@ BEGIN
        SET n = c.n + (d->>'n')::BIGINT, bytes = c.bytes + (d->>'bytes')::BIGINT
       FROM jsonb_array_elements(p_deltas) d
      WHERE c.job_id = (d->>'job_id')::BIGINT AND c.kind = p_kind AND c.stage = d->>'stage'
-       AND c.status = d->>'status' AND c.shard = (pg_backend_pid() % 8)::SMALLINT
+       AND c.status = d->>'status' AND c.shard = (pg_backend_pid() % 32)::SMALLINT
        AND EXISTS (SELECT 1 FROM migration_job j WHERE j.id = c.job_id);
     -- 이 shard에 행이 없었으면(다른 커넥션이 넣은 행을 지움) 새 행으로 음수를 남긴다 — 잡이 살아 있을 때만.
     INSERT INTO migration_job_counter AS c (job_id, kind, stage, status, shard, n, bytes)
     SELECT (d->>'job_id')::BIGINT, p_kind, d->>'stage', d->>'status',
-           (pg_backend_pid() % 8)::SMALLINT, (d->>'n')::BIGINT, (d->>'bytes')::BIGINT
+           (pg_backend_pid() % 32)::SMALLINT, (d->>'n')::BIGINT, (d->>'bytes')::BIGINT
       FROM jsonb_array_elements(p_deltas) d
      WHERE EXISTS (SELECT 1 FROM migration_job j WHERE j.id = (d->>'job_id')::BIGINT)
      ORDER BY 1, 3, 4

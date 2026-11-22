@@ -18,7 +18,9 @@ public record MigrationJobDetailResponse(Long id, MigrationProvider provider, St
                                          Instant completedAt, Instant createdAt,
                                          MigrationSourceSummary source, MigrationJobCounts counts,
                                          /** 항목 표에 나오지 않는 손실(링크 정리 실패 등). 대개 빈 목록이다. */
-                                         List<MigrationJobIssueResponse> jobIssues) {
+                                         List<MigrationJobIssueResponse> jobIssues,
+                                         /** 잡 옵션(기본값 채움). W1 추가. */
+                                         com.platform.migrationservice.migration.model.MigrationJobOptions options) {
 
     public static MigrationJobDetailResponse of(MigrationJobResponse job, MigrationSourceSummary source,
                                                 MigrationJobCounts counts,
@@ -26,6 +28,11 @@ public record MigrationJobDetailResponse(Long id, MigrationProvider provider, St
         return new MigrationJobDetailResponse(job.id(), job.provider(), job.sourceInstanceId(),
                 job.targetSpaceId(), job.mode(), job.status(), job.itemCount(), job.startedAt(),
                 job.completedAt(), job.createdAt(), source, counts,
-                jobIssues == null ? List.of() : List.copyOf(jobIssues));
+                jobIssues == null ? List.of() : List.copyOf(jobIssues), null);
+    }
+
+    public MigrationJobDetailResponse withOptions(com.platform.migrationservice.migration.model.MigrationJobOptions value) {
+        return new MigrationJobDetailResponse(id, provider, sourceInstanceId, targetSpaceId, mode, status, itemCount,
+                startedAt, completedAt, createdAt, source, counts, jobIssues, value);
     }
 }

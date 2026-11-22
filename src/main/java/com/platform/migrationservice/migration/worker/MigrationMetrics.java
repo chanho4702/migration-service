@@ -57,7 +57,7 @@ public class MigrationMetrics {
     }
 
     public void bytes(String direction, long count) {
-        Counter.builder("migration_bytes_total").baseUnit("bytes").tag("direction", direction)
+        Counter.builder("migration_bytes").baseUnit("bytes").tag("direction", direction)
                 .register(registry).increment(count);
     }
 
