@@ -12,12 +12,11 @@ import com.platform.migrationservice.migration.confluence.ConfluenceNormalizatio
 import com.platform.migrationservice.migration.confluence.ConfluenceStorageNormalizer;
 import com.platform.migrationservice.migration.confluence.dc.ConfluenceDcClient;
 import com.platform.migrationservice.migration.confluence.dc.ConfluenceDcCodes;
-import com.platform.migrationservice.migration.confluence.dc.ConfluenceDcCredentials;
 import com.platform.migrationservice.migration.confluence.dc.ConfluenceDcProperties;
 import com.platform.migrationservice.migration.confluence.media.MigrationMediaManifest;
 import com.platform.migrationservice.migration.MigrationItemIntake;
 import com.platform.migrationservice.migration.blob.BlobLedger;
-import com.platform.migrationservice.migration.blob.BlobSource;
+import com.platform.migrationservice.migration.blob.BlobTransferPort;
 import com.platform.migrationservice.migration.blob.BlobTransferService;
 import com.platform.migrationservice.migration.discovery.DiscoveredBlob;
 import com.platform.migrationservice.migration.ir.DocumentIrValidationException;
@@ -83,7 +82,7 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
     private final WikiImportApi wiki;
     private final com.platform.migrationservice.wiki.WikiPageExistence existence;
     private final MigrationPayloadStore payloads;
-    private final BlobTransferService transfer;
+    private final BlobTransferPort port;
     private final BlobLedger blobs;
     private final MigrationItemIntake intake;
     private final ConfluenceStorageNormalizer normalizer;
@@ -154,8 +153,6 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
         if (source.getAuthToken() == null) {
             throw MigrationStageException.permanent(ConfluenceDcIssues.SOURCE_MISSING);
         }
-        ConfluenceDcCredentials credentials = new ConfluenceDcCredentials(
-                source.getBaseUrl(), source.getSpaceKey(), source.getAuthToken());
         String pageId = snapshot.path("content").path("id").asText("");
 
         List<MigrationMediaManifest.Entry> entries = new ArrayList<>();
@@ -190,10 +187,10 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
                         row.transferredBytes(), row.actualSha256(), file.version(), row.id()));
                 continue;
             }
-            BlobSource download = new DcAttachmentSource(credentials, pageId, file);
             BlobTransferService.Staged staged;
             try {
-                staged = transfer.stage(work.jobId(), row.id(), download, file.size() > 0 ? file.size() : null);
+                // 통합 포트(W2): locator → DcBlobSourceOpener → 스풀·지문. 다른 공급자도 같은 길을 탄다.
+                staged = port.stage(work.jobId(), row.id());
             } catch (MigrationStageException exception) {
                 if (exception.isRetryable()) {
                     // 원본이 잠시 못 받는 상태다(속도 제한 포함). 삼키면 첨부 빠진 문서가 "성공"으로 남는다.
@@ -237,29 +234,6 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
         node.put("filename", file.filename());
         node.put("version", file.version());
         return node.toString();
-    }
-
-    /** DC 첨부 다운로드 — 한 번만 읽히는 HTTP 스트림이라 엔진이 스풀한다. */
-    private final class DcAttachmentSource implements BlobSource {
-        private final ConfluenceDcCredentials credentials;
-        private final String pageId;
-        private final SourceAttachment file;
-
-        DcAttachmentSource(ConfluenceDcCredentials credentials, String pageId, SourceAttachment file) {
-            this.credentials = credentials;
-            this.pageId = pageId;
-            this.file = file;
-        }
-
-        @Override
-        public java.io.InputStream open(long offset) {
-            return client.openAttachment(credentials, pageId, file.filename(), file.version());
-        }
-
-        @Override
-        public boolean repeatable() {
-            return false;
-        }
     }
 
     /**
