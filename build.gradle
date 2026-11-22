@@ -61,6 +61,8 @@ dependencies {
     implementation 'com.github.ben-manes.caffeine:caffeine'
     // 노션 HTML 내보내기 파서(W7, 결정 D-09) — MIT. 구문 트리만 쓰고 네트워크 로드(Jsoup.connect)는 쓰지 않는다.
     implementation 'org.jsoup:jsoup:1.21.2'
+    // 테스트에서 ZIP64 아카이브를 만드는 기준 구현(엔진은 자체 스트리밍 중앙 디렉터리 리더를 쓴다 — W4)
+    testImplementation 'org.apache.commons:commons-compress:1.27.1'
     runtimeOnly 'org.postgresql:postgresql'
     compileOnly 'org.projectlombok:lombok:1.18.46'
     annotationProcessor 'org.projectlombok:lombok:1.18.46'
@@ -81,7 +83,7 @@ springBoot { buildInfo() }
 
 tasks.named('test') {
     // 대용량(@Tag("scale")) 테스트는 기본 실행에서 뺀다 — 야간·수동: ./gradlew scaleTest
-    useJUnitPlatform { excludeTags 'scale' }
+    useJUnitPlatform { excludeTags 'scale', 'archive-scale' }
     // 골든 파일 재생성 스위치를 테스트 JVM까지 넘긴다: ./gradlew test -Dgolden.write=true
     systemProperty 'golden.write', System.getProperty('golden.write', 'false')
 }
@@ -94,3 +96,14 @@ tasks.register('scaleTest', Test) {
     maxHeapSize = '1g'
 }
 tasks.named('bootJar') { archiveFileName = 'app.jar' }
+
+// W4 아카이브 힙 상한 검증 — 10만 페이지 색인이 256MB 힙 안에서 끝나는지(./gradlew archiveScaleTest)
+tasks.register('archiveScaleTest', Test) {
+    description = '@Tag("archive-scale") 아카이브 색인 힙 상한 테스트(-Xmx256m)'
+    group = 'verification'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform { includeTags 'archive-scale' }
+    maxHeapSize = '256m'
+    testLogging { showStandardStreams = true }
+}
