@@ -73,7 +73,9 @@ class NotionHtmlGoldenTest {
         assertThat(md).contains("> 작게 자주 배포한다.");
         assertThat(md).contains("```shell\n./gradlew test\n./gradlew bootJar\n```");
         assertThat(md).contains("$$ E = mc^2 $$");
-        assertThat(md).contains("처리량은 $$ n \\log n $$ 입니다.");
+        // 백슬래시가 든 인라인 수식은 편집기 왕복에서 깨지므로 인라인 코드로 남는다(MATH_INLINE_AS_CODE)
+        assertThat(md).contains("처리량은 `n \\log n` 입니다.");
+        assertThat(rendered.markdownIssues()).contains(DocumentIrMarkdownWriter.MATH_INLINE_AS_CODE);
         assertThat(md).contains("::::columns\n:::column\n왼쪽\n:::\n:::column\n오른쪽\n:::\n::::");
         assertThat(md).contains("| 단계 | 담당 |\n| --- | --- |\n| 배포 | @김개발 |");
         assertThat(md).contains("::bookmark{url=\"https://github.com/example/repo\" title=\"example/repo: 저장소\"}");
@@ -97,8 +99,9 @@ class NotionHtmlGoldenTest {
         assertThat(md).contains("| 이름 | 상태 | 태그 | 마감 |");
         assertThat(md).contains("| [로그인 개선](notion-page:44444444-0000-4000-8000-000000000001) | :status[완료]{.success} | "
                 + ":status[백엔드]{.info} :status[긴급]{.danger} | @2026년 11월 30일 |");
-        // 셀 안의 파이프는 표를 깨지 않게 이스케이프된다
-        assertThat(md).contains("검색 \\| 속도");
+        // 셀 안의 파이프는 편집기가 `\|`를 지키지 못해 전각 막대로 바뀐다(TABLE_PIPE_REPLACED)
+        assertThat(md).contains("검색 ｜ 속도");
+        assertThat(rendered.markdownIssues()).contains(DocumentIrMarkdownWriter.TABLE_PIPE_REPLACED);
         assertThat(codes(rendered.issues())).contains("NOTION_DATABASE_VIEW_FLATTENED");
         golden("database", md);
     }
@@ -147,7 +150,8 @@ class NotionHtmlGoldenTest {
 
     /* ── 도구 ─────────────────────────────────────────────── */
 
-    record Rendered(JsonNode document, String markdown, List<MigrationNormalizationIssue> issues) {
+    record Rendered(JsonNode document, String markdown, List<MigrationNormalizationIssue> issues,
+                    List<String> markdownIssues) {
     }
 
     private Rendered render(String fixture, String path, String id, Map<String, ResolvedMigrationAsset> assets)
@@ -159,7 +163,8 @@ class NotionHtmlGoldenTest {
         NotionNormalizationResult result = normalizer.normalize(page, request(ref, assets));
         validator.validate(result.documentIr());
         DocumentIrMarkdownResult markdown = writer.write(result.documentIr(), DocumentIrMarkdownContext.none());
-        return new Rendered(result.documentIr(), markdown.markdown(), result.issues());
+        return new Rendered(result.documentIr(), markdown.markdown(), result.issues(),
+                markdown.issues().stream().map(issue -> issue.code()).toList());
     }
 
     private NotionHtmlNormalizationRequest request(NotionExportPageRef ref, Map<String, ResolvedMigrationAsset> assets) {

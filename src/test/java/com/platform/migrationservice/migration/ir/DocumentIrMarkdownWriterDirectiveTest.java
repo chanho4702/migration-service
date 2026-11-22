@@ -85,6 +85,21 @@ class DocumentIrMarkdownWriterDirectiveTest {
         assertThat(md).contains("상태 :status[완료]{.success} 모름 식 $$ x^2 $$");
     }
 
+    /** wiki-front 편집기 왕복에서 깨지는 두 형태를 피한다(markdown.migrationGolden.test.ts 실측). */
+    @Test
+    void 편집기가_못_지키는_셀_파이프와_백슬래시_인라인_수식은_안전한_꼴로_바꾸고_보고한다() throws Exception {
+        String md = render("""
+                [{"id":"t","type":"table","content":[
+                  {"id":"r","type":"tableRow","content":[
+                    {"id":"c","type":"tableCell","content":[{"id":"p","type":"paragraph","content":[{"id":"x","type":"text","text":"a | b"}]}]}]}]},
+                 {"id":"q","type":"paragraph","content":[
+                   {"id":"m","type":"text","text":"n \\\\log n","attrs":{"display":"math"}}]}]
+                """);
+
+        assertThat(md).contains("| a ｜ b |").doesNotContain("\\|");
+        assertThat(md).contains("`n \\log n`");
+    }
+
     private String render(String content) throws Exception {
         JsonNode document = json.readTree("""
                 {"schemaVersion":1,"documentId":"notion:test","title":"t",

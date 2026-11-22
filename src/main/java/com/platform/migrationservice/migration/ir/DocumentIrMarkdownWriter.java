@@ -47,6 +47,14 @@ public class DocumentIrMarkdownWriter {
     /** 선언되지 않은 자산을 가리키는 이미지·첨부. 파일 이름조차 알 수 없다. */
     public static final String MEDIA_UNRESOLVED = "MEDIA_UNRESOLVED";
 
+    /** 표 셀 안의 `|`를 전각 막대(U+FF5C)로 바꿨다 — 편집기가 `\|`를 지키지 못한다. */
+    public static final String TABLE_PIPE_REPLACED = "TABLE_PIPE_REPLACED";
+
+    /** 편집기 왕복에서 깨지는 인라인 수식을 인라인 코드로 남겼다. */
+    public static final String MATH_INLINE_AS_CODE = "MATH_INLINE_AS_CODE";
+
+    static final char FULLWIDTH_PIPE = '｜';
+
     /** wiki-front `editor/extensions/textColors.ts`의 TEXT_COLORS와 같은 목록이어야 한다. */
     private static final Set<String> TEXT_COLORS = Set.of(
             "gray", "red", "orange", "yellow", "green", "teal", "blue", "purple", "magenta");
@@ -530,7 +538,14 @@ public class DocumentIrMarkdownWriter {
                     .replace("\n", " ")
                     .replaceAll(" {2,}", " ")
                     .trim();
-            return flattened.replace("|", "\\|");
+            if (flattened.indexOf('|') < 0) {
+                return flattened;
+            }
+            // GFM 이스케이프 `\|`는 쓰지 않는다 — wiki-front 편집기(tiptap-markdown 표 직렬화)가 셀 안
+            // `\|`를 맨 `|`로 되써서, 이관 문서를 한 번 열어 저장하면 셀이 쪼개지고 두 번째 저장에서
+            // 열이 통째로 사라진다(markdown.migrationGolden.test.ts 실측). 전각 막대로 바꾸고 보고한다.
+            issue(TABLE_PIPE_REPLACED, "table:cell");
+            return flattened.replace('|', FULLWIDTH_PIPE);
         }
 
         /* ── 인라인 ─────────────────────────────────────────────── */
@@ -576,6 +591,13 @@ public class DocumentIrMarkdownWriter {
                 // (macroBlock.test.ts "인라인 $$ x $$ 수식"). 이스케이프하면 수식이 깨진다.
                 String expression = mathExpression(node);
                 if (!expression.isBlank()) {
+                    if (!escapeFree(expression)) {
+                        // 편집기는 문단 안 글자로 다뤄 `\`·`*`·`[` 등을 이스케이프한다 — `\log`가 `\\log`가
+                        // 되어 수식이 깨진다(왕복 실측). 원문을 지키려 인라인 코드로 남기고 보고한다.
+                        // 블록 수식(`$$ … $$` 단독 문단)은 매크로 노드라 원문 그대로 산다.
+                        issue(MATH_INLINE_AS_CODE, "math:inline");
+                        return "`" + expression.replace("`", "") + "`";
+                    }
                     return "$$ " + expression + " $$";
                 }
             }
@@ -810,6 +832,11 @@ public class DocumentIrMarkdownWriter {
     static boolean isSafeHttpUrl(String url) {
         String lower = url.toLowerCase(Locale.ROOT);
         return (lower.startsWith("https://") || lower.startsWith("http://")) && !lower.contains(" ");
+    }
+
+    /** {@link #escape}가 손대지 않는 문자열인가 — 인라인 수식이 편집기 왕복을 그대로 견디는 조건. */
+    static boolean escapeFree(String value) {
+        return escape(value, false).equals(value);
     }
 
     /** 링크 라벨 안에서는 대괄호만 문제가 된다 — 나머지 문법은 라벨 안에서도 그대로 산다. */
