@@ -84,6 +84,19 @@ platform:
     # 원본 자격증명 암호화 키(AES-256-GCM, 용도별 시크릿 — N5). "신,구" 쉼표 목록이면 회전.
     # 비어 있으면 토큰이 필요한 잡을 만들 수 없다(평문 폴백 없음, C-8).
     secret-key: ${MIGRATION_SECRET_KEY:}
+    # 아카이브 원본 S3(Range 읽기, W4). 잡이 location.credentials를 주면 그 값이 우선이다.
+    # MinIO·s3mock 호환을 위해 path-style이 기본이다.
+    s3:
+      endpoint: ${MIGRATION_S3_ENDPOINT:}
+      region: ${MIGRATION_S3_REGION:us-east-1}
+      access-key: ${MIGRATION_S3_ACCESS_KEY:}
+      secret-key: ${MIGRATION_S3_SECRET_KEY:}
+      path-style: ${MIGRATION_S3_PATH_STYLE:true}
+    # 컨플루언스 XML 아카이브(W4): 내보낸 서버의 시간대(entities.xml 날짜에 시간대가 없다), 열어 둘 잡 수·유휴 시간
+    confluence-archive:
+      server-time-zone: ${MIGRATION_ARCHIVE_SERVER_TIME_ZONE:UTC}
+      sessions: ${MIGRATION_ARCHIVE_SESSIONS:4}
+      session-idle: ${MIGRATION_ARCHIVE_SESSION_IDLE:PT30M}
     # 이슈 상세 행은 (잡, 심각도, 코드)마다 이만큼만 남기고 나머지는 집계로만 센다(S-16).
     issue-sample-limit: ${MIGRATION_ISSUE_SAMPLE_LIMIT:1000}
     dc:

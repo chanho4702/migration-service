@@ -61,6 +61,11 @@ dependencies {
     implementation 'com.github.ben-manes.caffeine:caffeine'
     // 노션 HTML 내보내기 파서(W7, 결정 D-09) — MIT. 구문 트리만 쓰고 네트워크 로드(Jsoup.connect)는 쓰지 않는다.
     implementation 'org.jsoup:jsoup:1.21.2'
+    // 아카이브 원본 S3 Range 읽기(W4 AC-4.2) — 동기 클라이언트만 쓴다(netty 비동기 클라이언트는 뺀다)
+    implementation platform('software.amazon.awssdk:bom:2.49.6')
+    implementation('software.amazon.awssdk:s3') {
+        exclude group: 'software.amazon.awssdk', module: 'netty-nio-client'
+    }
     // 테스트에서 ZIP64 아카이브를 만드는 기준 구현(엔진은 자체 스트리밍 중앙 디렉터리 리더를 쓴다 — W4)
     testImplementation 'org.apache.commons:commons-compress:1.27.1'
     runtimeOnly 'org.postgresql:postgresql'

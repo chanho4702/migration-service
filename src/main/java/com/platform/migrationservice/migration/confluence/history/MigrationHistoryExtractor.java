@@ -71,6 +71,25 @@ public class MigrationHistoryExtractor {
         return issues;
     }
 
+    /**
+     * 이미 손에 든 지난 버전들(DC REST 지난 버전 응답 모양: title·version{number,when,by,message}·body.storage)로
+     * HISTORY payload를 쓴다. XML 아카이브가 쓴다 — 크기 상한·변환·건너뛰기 규칙이 DC와 같다.
+     * 보존 개수(keep)는 호출부가 이미 잘라서 넘긴다. 오래된 것부터 넘긴다.
+     */
+    public List<MigrationStageIssue> extractFrom(MigrationStageWork work,
+                                                 ConfluenceFragmentConverter.Fragment fragment,
+                                                 List<? extends JsonNode> versions) {
+        List<MigrationStageIssue> issues = new ArrayList<>();
+        List<MigrationHistoryPayload.Entry> entries = new ArrayList<>();
+        for (JsonNode content : versions) {
+            int number = content.path("version").path("number").asInt(0);
+            convertOne(work, fragment, number, content, issues).ifPresent(entries::add);
+        }
+        payloads.write(work.itemId(), MigrationPayloadKind.HISTORY,
+                write(MigrationHistoryPayload.of(entries)));
+        return issues;
+    }
+
     private Optional<MigrationHistoryPayload.Entry> fetchOne(MigrationStageWork work,
                                                              ConfluenceDcCredentials credentials,
                                                              ConfluenceFragmentConverter.Fragment fragment,
@@ -90,7 +109,15 @@ public class MigrationHistoryExtractor {
             issues.add(MigrationStageIssue.warning(ConfluenceDcIssues.HISTORY_VERSION_SKIPPED, reference));
             return Optional.empty();
         }
+        return convertOne(work, fragment, number, content, issues);
+    }
 
+    /** 받아 둔 지난 버전 하나를 우리 마크다운으로 — DC·아카이브 공용. */
+    private Optional<MigrationHistoryPayload.Entry> convertOne(MigrationStageWork work,
+                                                               ConfluenceFragmentConverter.Fragment fragment,
+                                                               int number, JsonNode content,
+                                                               List<MigrationStageIssue> issues) {
+        String reference = "version:" + work.externalObjectId() + "@" + number;
         String storage = content.path("body").path("storage").path("value").asText("");
         if (storage.getBytes(StandardCharsets.UTF_8).length > properties.maxHistoryVersionBytes()) {
             // 현재본은 상한 없이 옮긴다 — 이력만 자른다. 지난 버전 하나가 DB를 채우는 것보다,

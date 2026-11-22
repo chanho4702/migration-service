@@ -54,6 +54,11 @@ public final class ConfluenceArchiveAssembler {
      * 힙은 문서 수와 무관하다.
      */
     public void forEachPage(String spaceKey, Consumer<ArchivePageSummary> sink) {
+        forEachPageAfter(spaceKey, null, sink);
+    }
+
+    /** afterId 다음 문서부터(id 순서) — 발견 재개용. */
+    public void forEachPageAfter(String spaceKey, String afterId, Consumer<ArchivePageSummary> sink) {
         String wantedSpaceId = null;
         if (spaceKey != null && !spaceKey.isBlank()) {
             wantedSpaceId = index.spaceByKey(spaceKey)
@@ -61,14 +66,14 @@ public final class ConfluenceArchiveAssembler {
                     .orElseThrow(() -> new ArchiveException(ArchiveCodes.SPACE_MISSING, spaceKey));
         }
         String filter = wantedSpaceId;
-        index.forEachCurrentPage(page -> {
+        index.forEachCurrentPageAfter(afterId, page -> {
             String spaceId = page.refId("space").orElse(null);
             if (filter != null && !filter.equals(spaceId)) {
                 return;
             }
             String key = spaceId == null ? "" : index.space(spaceId).map(s -> s.textOr("", "key")).orElse("");
             sink.accept(new ArchivePageSummary(page.id(), type(page), page.textOr("", "title"),
-                    (int) page.longValue("version", 1), ancestors(page, new ArrayList<>()), key));
+                    (int) page.longValue("version", 1), ancestors(page, new ArrayList<>()), key, position(page)));
         });
     }
 
@@ -157,6 +162,12 @@ public final class ConfluenceArchiveAssembler {
         List<ObjectNode> comments = comments(page.id(), issues);
         List<ObjectNode> versions = history(page, currentVersion, historyVersions, issues);
         return new ArchivePageBundle(page.id(), spaceKey, snapshot, comments, versions, attachmentRefs, issues);
+    }
+
+    /** 원본 형제 순서(`position`). 없거나 숫자가 아니면 null — 발견 순서를 쓴다. */
+    private static Integer position(ArchiveObject page) {
+        long p = page.longValue("position", Long.MIN_VALUE);
+        return p == Long.MIN_VALUE || p < 0 || p > Integer.MAX_VALUE ? null : (int) p;
     }
 
     private static String type(ArchiveObject page) {

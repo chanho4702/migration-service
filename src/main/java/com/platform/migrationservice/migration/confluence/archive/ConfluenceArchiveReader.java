@@ -79,6 +79,10 @@ public final class ConfluenceArchiveReader implements Closeable {
         assembler.forEachPage(spaceKey, sink);
     }
 
+    public void forEachPageAfter(String spaceKey, String afterId, Consumer<ArchivePageSummary> sink) {
+        assembler.forEachPageAfter(spaceKey, afterId, sink);
+    }
+
     public ArchivePageBundle assemble(String pageId, int historyVersions, boolean attachmentHistory) {
         return assembler.assemble(pageId, historyVersions, attachmentHistory);
     }

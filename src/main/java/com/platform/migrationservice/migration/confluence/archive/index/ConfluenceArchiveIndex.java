@@ -132,8 +132,21 @@ public final class ConfluenceArchiveIndex implements Closeable {
 
     /** 현재본 페이지·블로그를 id 순서로 흘린다. 힙은 블록 하나 분량이다. */
     public void forEachCurrentPage(Consumer<ArchiveObject> sink) {
-        index.scan(IndexKind.CURRENT_PAGE.min(), IndexKind.CURRENT_PAGE.max(),
-                (key, payload) -> sink.accept(read(payload)));
+        forEachCurrentPageAfter(null, sink);
+    }
+
+    /**
+     * afterId 다음부터(키 순서) 흘린다 — 발견 재개 커서. null이면 처음부터.
+     * 키 순서는 숫자 id 순서와 같다(컨플루언스 content id는 숫자다).
+     */
+    public void forEachCurrentPageAfter(String afterId, Consumer<ArchiveObject> sink) {
+        long from = afterId == null || afterId.isBlank()
+                ? IndexKind.CURRENT_PAGE.min()
+                : IndexKind.CURRENT_PAGE.key(afterId) + 1;
+        if (from > IndexKind.CURRENT_PAGE.max()) {
+            return;
+        }
+        index.scan(from, IndexKind.CURRENT_PAGE.max(), (key, payload) -> sink.accept(read(payload)));
     }
 
     // ── 통계 ──

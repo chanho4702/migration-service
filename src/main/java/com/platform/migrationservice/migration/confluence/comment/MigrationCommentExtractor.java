@@ -58,7 +58,16 @@ public class MigrationCommentExtractor {
      */
     public List<MigrationStageIssue> extract(MigrationStageWork work, ConfluenceDcCredentials credentials,
                                              ConfluenceFragmentConverter.Fragment fragment) {
-        List<JsonNode> source = fetchAll(credentials, work.externalObjectId());
+        return extractFrom(work, fetchAll(credentials, work.externalObjectId()), fragment);
+    }
+
+    /**
+     * 이미 손에 든 원본 댓글 목록(DC REST `child/comment` 결과 항목 모양)으로 COMMENTS payload를 쓴다.
+     * DC는 {@link #extract}가 받아 와서 넘기고, XML 아카이브는 조립기가 같은 모양으로 만들어 넘긴다 —
+     * 인라인 강등·답글 평탄화·변환 규칙이 원본 경로마다 갈라지지 않게 한 곳에 둔다.
+     */
+    public List<MigrationStageIssue> extractFrom(MigrationStageWork work, List<? extends JsonNode> source,
+                                                 ConfluenceFragmentConverter.Fragment fragment) {
         if (source.isEmpty()) {
             // payload를 지우지는 않는다. 원본에서 댓글이 사라진 경우 다음 RESOLVE가 이미 옮긴 댓글을
             // 지우지 않는 것과 같은 방향이다 — 이관은 더하기만 한다.
@@ -141,7 +150,7 @@ public class MigrationCommentExtractor {
     }
 
     /** 원본이 알려주는 직계 부모. ancestors의 마지막이 문서 자신이면 최상위 댓글이다. */
-    private Map<String, String> parentIds(List<JsonNode> source, String contentId) {
+    private Map<String, String> parentIds(List<? extends JsonNode> source, String contentId) {
         Map<String, String> parents = new LinkedHashMap<>();
         for (JsonNode comment : source) {
             String id = comment.path("id").asText("");
