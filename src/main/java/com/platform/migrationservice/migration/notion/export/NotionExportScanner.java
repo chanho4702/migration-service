@@ -48,7 +48,7 @@ public final class NotionExportScanner {
      * 1차 훑기. 포맷이 HTML 내보내기가 아니면 {@link NotionExportException}으로 거부한다 —
      * Markdown &amp; CSV는 결정 D-08로 "HTML로 다시 내보내세요".
      */
-    public NotionExportScanSummary scan(NotionExportArchive archive, NotionExportIndex index) throws IOException {
+    public NotionExportScanSummary scan(NotionArchive archive, NotionExportIndex index) throws IOException {
         Counters counters = new Counters();
         try {
             archive.forEachEntry(entry -> {
@@ -132,7 +132,7 @@ public final class NotionExportScanner {
      * 2차 훑기 — 페이지마다 부모를 붙여 흘려 보낸다. {@link #scan}이 같은 색인을 채운 뒤에만 부른다.
      * 파트 간 중복 경로의 뒷 사본은 건너뛴다(색인의 좌표와 다르다).
      */
-    public void forEachPage(NotionExportArchive archive, NotionExportIndex index,
+    public void forEachPage(NotionArchive archive, NotionExportIndex index,
                             Consumer<NotionExportPageRef> consumer) throws IOException {
         try {
             archive.forEachEntry(entry -> {
@@ -232,7 +232,7 @@ public final class NotionExportScanner {
      * 사이트맵의 중첩 목록({@code li > a} 안의 {@code ul > li > a})에서 부모를 읽어 색인에 반영한다.
      * 평평한 목록이면 반영할 것이 없다 — 디렉터리 규칙이 그대로 쓰인다.
      */
-    private boolean applySitemap(NotionExportArchive archive, NotionExportIndex index, Counters counters,
+    private boolean applySitemap(NotionArchive archive, NotionExportIndex index, Counters counters,
                                  String sitemapPath, ZipEntryLocator locator) throws IOException {
         if (locator.size() > archive.limits().maxHtmlBytes()) {
             counters.issue(MigrationIssueSeverity.WARNING, "NOTION_EXPORT_SITEMAP_TOO_LARGE", sitemapPath);

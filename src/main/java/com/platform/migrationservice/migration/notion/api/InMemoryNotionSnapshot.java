@@ -43,6 +43,20 @@ public final class InMemoryNotionSnapshot implements NotionSnapshotSink {
         }
     }
 
+    /**
+     * 저장해 둔 부분 스냅샷에서 다시 시작한다(EXTRACT가 체크포인트마다 페이로드에 쓴 값). 파일 위치는
+     * 응답을 다시 훑어 복원한다.
+     */
+    public static InMemoryNotionSnapshot resume(ObjectMapper objectMapper, JsonNode saved) {
+        InMemoryNotionSnapshot snapshot = new InMemoryNotionSnapshot(objectMapper);
+        if (saved.hasNonNull("page")) {
+            snapshot.page(saved.get("page"));
+        }
+        saved.path("blockChildren").fields().forEachRemaining(entry ->
+                entry.getValue().forEach(response -> snapshot.children(entry.getKey(), response)));
+        return snapshot;
+    }
+
     /** 정규화기 입력 — {@code snapshotVersion/notionApiVersion/page/blockChildren}. */
     public JsonNode snapshot() {
         return snapshot;

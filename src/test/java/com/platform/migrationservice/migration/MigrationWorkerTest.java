@@ -51,6 +51,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
         "platform.migration.worker.retry-backoff=PT10S",
         "platform.migration.worker.retry-backoff-max=PT1M",
         "platform.migration.worker.lease=PT2M",
+        // 이 테스트는 NOTION 자리에 프로그래머블 가짜 handler를 끼운다 — 실제 노션 handler는 끈다
+        "platform.migration.notion.handlers-enabled=false",
 })
 @ActiveProfiles("test")
 @Import(MigrationWorkerTest.StageHandlers.class)

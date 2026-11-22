@@ -1,0 +1,313 @@
+package com.platform.migrationservice.migration.notion.engine;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.platform.migrationservice.migration.MigrationJobService;
+import com.platform.migrationservice.migration.discovery.MigrationDiscoveryRunner;
+import com.platform.migrationservice.migration.model.MigrationItemStatus;
+import com.platform.migrationservice.migration.model.MigrationJob;
+import com.platform.migrationservice.migration.model.MigrationJobMode;
+import com.platform.migrationservice.migration.model.MigrationJobStatus;
+import com.platform.migrationservice.migration.model.MigrationObjectMapping;
+import com.platform.migrationservice.migration.model.MigrationProvider;
+import com.platform.migrationservice.migration.model.MigrationSource;
+import com.platform.migrationservice.migration.notion.api.FakeNotionServer;
+import com.platform.migrationservice.migration.notion.export.SyntheticNotionExport;
+import com.platform.migrationservice.migration.repository.MigrationItemRepository;
+import com.platform.migrationservice.migration.repository.MigrationJobRepository;
+import com.platform.migrationservice.migration.repository.MigrationObjectMappingRepository;
+import com.platform.migrationservice.migration.repository.MigrationSourceRepository;
+import com.platform.migrationservice.migration.worker.MigrationWorker;
+import com.platform.migrationservice.permission.FakePermissionClient;
+import com.platform.migrationservice.permission.SpaceAction;
+import com.platform.migrationservice.support.TestLedger;
+import com.platform.migrationservice.wiki.WikiImportTestSupport;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.zip.ZipEntry;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * 노션 두 공급자를 실제 원장(Testcontainers PostgreSQL)에 연결해 발견 → EXTRACT → NORMALIZE → MEDIA_COPY →
+ * RESOLVE → VERIFY를 끝까지 돈다. 원본은 합성 내보내기 zip(마운트 디렉터리)과 가짜 노션 HTTP 서버, 대상은
+ * 가짜 위키 import 서버 — 셋 다 실제 I/O다(목 금지).
+ *
+ * 확인하는 사실: 계층(부모 문서), 재실행 멱등(문서 수 그대로), blob 원장 등록(위치만, 바이트는 W2), 그리고
+ * AC-8.2 — 내보내기와 API가 같은 워크스페이스 id로 object map을 공유해 중복 문서가 생기지 않는다.
+ */
+@SpringBootTest
+@ActiveProfiles("test")
+class NotionLedgerPipelineTest extends WikiImportTestSupport {
+
+    private static final long ADMIN = 11L;
+    private static final Instant NOW = Instant.parse("2026-11-23T00:00:00Z");
+    private static final FakeNotionServer NOTION = start();
+
+    private static FakeNotionServer start() {
+        try {
+            return new FakeNotionServer();
+        } catch (IOException exception) {
+            throw new UncheckedIOException(exception);
+        }
+    }
+
+    @DynamicPropertySource
+    static void notionProperties(DynamicPropertyRegistry registry) {
+        registry.add("platform.migration.notion.base-url", NOTION::baseUrl);
+    }
+
+    @Autowired JdbcTemplate jdbc;
+    @Autowired MigrationDiscoveryRunner runner;
+    @Autowired MigrationJobService migrations;
+    @Autowired MigrationWorker worker;
+    @Autowired MigrationJobRepository jobs;
+    @Autowired MigrationItemRepository items;
+    @Autowired MigrationSourceRepository sources;
+    @Autowired MigrationObjectMappingRepository mappings;
+    @Autowired FakePermissionClient permissions;
+    @Autowired NotionExportSessions sessions;
+    @Value("${platform.migration.source-dir}") String sourceDir;
+
+    private final ObjectMapper json = new ObjectMapper();
+    private Long spaceId;
+    private Path exportDir;
+
+    @BeforeEach
+    void setUp() throws IOException {
+        wiki.reset();
+        permissions.reset();
+        TestLedger.reset(jdbc);
+        spaceId = wiki.putSpace("노션 이관 대상");
+        permissions.allow(ADMIN, spaceId, SpaceAction.ADMIN);
+        exportDir = Path.of(sourceDir).resolve("notion-" + UUID.randomUUID());
+        Files.createDirectories(exportDir);
+    }
+
+    @AfterEach
+    void tearDown() {
+        sessions.closeAll();
+    }
+
+    @Test
+    void 내보내기_잡이_계층_DB_첨부원장까지_옮기고_재실행해도_문서가_늘지_않는다() throws Exception {
+        SyntheticNotionExport.Expected expected = SyntheticNotionExport.seed(5).pages(12).fanout(3)
+                .databases(1).rowsPerDatabase(3).attachmentsPerPage(1).parts(2).write(exportDir);
+
+        MigrationJob job = exportJob("workspace-export");
+        MigrationDiscoveryRunner.Tally tally = runner.runNow(job.getId(), NOW);
+        assertThat(tally.discovered()).isEqualTo(expected.pageCount());
+
+        migrations.start(ADMIN, job.getId(), NOW);
+        worker.drain(job.getId(), 500, () -> NOW);
+
+        assertThat(jdbc.queryForList("SELECT status || ':' || stage || ':' || coalesce(last_error_code, '-') "
+                + "FROM migration_item WHERE job_id = ? AND status <> 'COMPLETED'", String.class, job.getId())).isEmpty();
+        // 문서 항목은 전부 끝났지만 첨부 blob이 전송 대기(W2 전)라 잡은 마감되지 않는다 — 첨부 빠진 잡을
+        // COMPLETED로 보이지 않게 하는 원장 규칙 그대로다
+        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus()).isEqualTo(MigrationJobStatus.RUNNING);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM migration_blob WHERE job_id = ? AND status = 'PENDING'",
+                Integer.class, job.getId())).isEqualTo((int) expected.assetCount());
+        assertThat(items.findByJobIdAndStatusOrderByIdAsc(job.getId(), MigrationItemStatus.DEAD_LETTER)).isEmpty();
+        assertThat(wiki.pageCount()).isEqualTo((int) expected.pageCount());
+
+        // 계층: 원본 부모의 대상 문서가 곧 위키 부모다. object map은 NOTION 이름공간(AC-8.2)
+        for (Map.Entry<String, String[]> page : expected.pages().entrySet()) {
+            long target = targetOf("workspace-export", page.getValue()[0]);
+            Long parent = wiki.page(target).parentId;
+            if (page.getValue()[1] == null) {
+                assertThat(parent).as(page.getKey()).isNull();
+            } else {
+                assertThat(parent).as(page.getKey()).isEqualTo(targetOf("workspace-export", page.getValue()[1]));
+            }
+        }
+        String bodies = String.join("\n", wiki.pages().stream().map(page -> page.content).toList());
+        assertThat(bodies).contains(":::details[접힌 내용]").contains("::::columns")
+                .contains(":::properties").contains("| 이름 | 상태 |").contains("](notion-page:");
+        // 첨부는 위치만 원장에 — 바이트 전송(W2) 전에는 PENDING이고 본문은 "이관되지 않은 요소"로 남는다
+        Integer blobs = jdbc.queryForObject("SELECT count(*) FROM migration_blob WHERE job_id = ?", Integer.class,
+                job.getId());
+        assertThat(blobs).isEqualTo((int) expected.assetCount());
+        String locator = jdbc.queryForObject("SELECT source_locator FROM migration_blob WHERE job_id = ? LIMIT 1",
+                String.class, job.getId());
+        assertThat(json.readTree(locator).path("locator").asText()).startsWith("notion-export:p=");
+        assertThat(issueCodes(job.getId())).contains("NOTION_MEDIA_TRANSFER_PENDING", "NOTION_MEDIA_NOT_COPIED");
+
+        // 재실행 — 원본이 그대로면 새 문서·새 리비전이 없다
+        MigrationJob again = exportJob("workspace-export");
+        runner.runNow(again.getId(), NOW);
+        migrations.start(ADMIN, again.getId(), NOW);
+        worker.drain(again.getId(), 500, () -> NOW);
+        assertThat(wiki.pageCount()).isEqualTo((int) expected.pageCount());
+        assertThat(wiki.pages()).allSatisfy(page -> assertThat(page.revisions).hasSize(1));
+    }
+
+    @Test
+    void API_잡이_하위_페이지와_데이터베이스_행까지_옮기고_내보내기와_object_map을_공유한다() throws Exception {
+        Ids ids = seedNotion();
+
+        MigrationJob job = apiJob("workspace-shared", ids.root());
+        MigrationDiscoveryRunner.Tally tally = runner.runNow(job.getId(), NOW);
+        assertThat(tally.discovered()).isEqualTo(5);
+
+        migrations.start(ADMIN, job.getId(), NOW);
+        worker.drain(job.getId(), 500, () -> NOW);
+
+        assertThat(items.findByJobIdAndStatusOrderByIdAsc(job.getId(), MigrationItemStatus.DEAD_LETTER)).isEmpty();
+        assertThat(wiki.pageCount()).isEqualTo(5);
+        long root = targetOf("workspace-shared", ids.root());
+        long child = targetOf("workspace-shared", ids.child());
+        long database = targetOf("workspace-shared", ids.database());
+        assertThat(wiki.page(child).parentId).isEqualTo(root);
+        assertThat(wiki.page(database).parentId).isEqualTo(root);
+        assertThat(wiki.page(targetOf("workspace-shared", ids.row())).parentId).isEqualTo(database);
+        assertThat(wiki.page(root).content).contains("[하위 문서](notion-page:" + ids.child() + ")");
+        assertThat(wiki.page(database).content).contains("| 이름 | 상태 |")
+                .contains("[첫 행](notion-page:" + ids.row() + ")").contains(":status[완료]{.success}");
+        assertThat(wiki.page(targetOf("workspace-shared", ids.row())).content).startsWith(":::properties");
+        // 파일은 URL이 아니라 위치로
+        String locator = jdbc.queryForObject("SELECT source_locator FROM migration_blob WHERE job_id = ?",
+                String.class, job.getId());
+        assertThat(json.readTree(locator).path("locator").asText())
+                .isEqualTo("notion-file:block=" + ids.image() + ";page=" + ids.root());
+        assertThat(locator).doesNotContain("X-Amz").doesNotContain("http");
+        assertThat(NOTION.rateLimitedCount()).isZero();
+
+        // AC-8.2 — 같은 워크스페이스 id로 내보내기를 돌리면 같은 문서를 갱신한다(중복 0)
+        String compact = ids.child().replace("-", "");
+        SyntheticNotionExport.zip(exportDir.resolve("Export-Part-1.zip"), zip -> put(zip,
+                "하위 문서 " + compact + ".html",
+                "<html><head><title>하위 문서 v2</title></head><body><article id=\"" + ids.child()
+                        + "\" class=\"page sans\"><header><h1 class=\"page-title\">하위 문서 v2</h1></header>"
+                        + "<div class=\"page-body\"><p class=\"\">내보내기에서 온 본문</p></div></article></body></html>"));
+        MigrationJob export = exportJob("workspace-shared");
+        runner.runNow(export.getId(), NOW);
+        migrations.start(ADMIN, export.getId(), NOW);
+        worker.drain(export.getId(), 500, () -> NOW);
+
+        assertThat(wiki.pageCount()).isEqualTo(5);
+        assertThat(targetOf("workspace-shared", ids.child())).isEqualTo(child);
+        assertThat(wiki.page(child).title).isEqualTo("하위 문서 v2");
+        assertThat(wiki.page(child).content).contains("내보내기에서 온 본문");
+    }
+
+    /* ── 도구 ─────────────────────────────────────────────── */
+
+    private long targetOf(String instance, String notionId) {
+        return mappings.findBySourceKey(MigrationObjectMapping.sourceKeyFor(MigrationProvider.NOTION, instance,
+                        notionId))
+                .map(MigrationObjectMapping::getTargetPageId)
+                .orElseThrow(() -> new AssertionError("object map 없음: " + notionId));
+    }
+
+    private List<String> issueCodes(long jobId) {
+        return jdbc.queryForList("SELECT DISTINCT code FROM migration_issue WHERE job_id = ?", String.class, jobId);
+    }
+
+    private MigrationJob exportJob(String instance) {
+        MigrationJob job = jobs.save(MigrationJob.create(MigrationProvider.NOTION_EXPORT, instance, spaceId, ADMIN,
+                MigrationJobMode.IMPORT));
+        String relative = Path.of(sourceDir).relativize(exportDir).toString().replace('\\', '/');
+        ObjectNode config = json.createObjectNode();
+        config.putObject("location").put("kind", "MOUNT").put("path", relative);
+        sources.save(MigrationSource.ofConfig(job.getId(), config.toString(), null));
+        return job;
+    }
+
+    private MigrationJob apiJob(String instance, String rootId) {
+        MigrationJob job = jobs.save(MigrationJob.create(MigrationProvider.NOTION, instance, spaceId, ADMIN,
+                MigrationJobMode.IMPORT));
+        ObjectNode config = json.createObjectNode();
+        config.putArray("rootPageIds").add(rootId);
+        sources.save(MigrationSource.ofConfig(job.getId(), config.toString(), FakeNotionServer.TOKEN));
+        return job;
+    }
+
+    record Ids(String root, String child, String database, String row, String row2, String image) {
+    }
+
+    private Ids seedNotion() {
+        Ids ids = new Ids(UUID.randomUUID().toString(), UUID.randomUUID().toString(), UUID.randomUUID().toString(),
+                UUID.randomUUID().toString(), UUID.randomUUID().toString(), UUID.randomUUID().toString());
+        NOTION.putPage(page(ids.root(), "API 루트", null));
+        NOTION.putPage(page(ids.child(), "하위 문서", null));
+        NOTION.putPage(page(ids.row(), "첫 행", "green"));
+        NOTION.putPage(page(ids.row2(), "둘째 행", "default"));
+        ObjectNode image = json.createObjectNode().put("type", "file");
+        image.putObject("file").put("url", "https://stale.example/x.png").put("expiry_time", "2000-01-01T00:00:00Z");
+        image.putArray("caption");
+        image.put("name", "flow.png");
+        NOTION.putChildren(ids.root(), List.of(
+                block(UUID.randomUUID().toString(), "paragraph", false, rich("루트 본문")),
+                block(ids.child(), "child_page", true, json.createObjectNode().put("title", "하위 문서")),
+                block(ids.database(), "child_database", false, json.createObjectNode().put("title", "작업")),
+                block(ids.image(), "image", false, image)));
+        NOTION.putChildren(ids.child(), List.of(block(UUID.randomUUID().toString(), "paragraph", false, rich("자식 본문"))));
+        NOTION.putChildren(ids.row(), List.of());
+        NOTION.putChildren(ids.row2(), List.of());
+        NOTION.putDatabase(ids.database(), Map.of(UUID.randomUUID().toString(),
+                List.of(page(ids.row(), "첫 행", "green"), page(ids.row2(), "둘째 행", "default"))));
+        return ids;
+    }
+
+    private ObjectNode page(String id, String title, String statusColor) {
+        ObjectNode page = json.createObjectNode().put("object", "page").put("id", id)
+                .put("last_edited_time", "2026-11-20T00:00:00.000Z");
+        ObjectNode properties = page.putObject("properties");
+        properties.putObject("이름").put("id", "title").put("type", "title").putArray("title").add(text(title));
+        if (statusColor != null) {
+            ObjectNode status = properties.putObject("상태").put("id", "s").put("type", "status");
+            status.putObject("status").put("name", "green".equals(statusColor) ? "완료" : "대기")
+                    .put("color", statusColor);
+        }
+        return page;
+    }
+
+    private ObjectNode block(String id, String type, boolean hasChildren, ObjectNode body) {
+        ObjectNode block = json.createObjectNode().put("object", "block").put("id", id).put("type", type)
+                .put("has_children", hasChildren);
+        block.set(type, body);
+        return block;
+    }
+
+    private ObjectNode rich(String value) {
+        ObjectNode body = json.createObjectNode();
+        body.putArray("rich_text").add(text(value));
+        return body;
+    }
+
+    private ObjectNode text(String value) {
+        ObjectNode segment = json.createObjectNode().put("type", "text").put("plain_text", value);
+        segment.putObject("text").put("content", value);
+        segment.putObject("annotations").put("color", "default");
+        return segment;
+    }
+
+    private static void put(java.util.zip.ZipOutputStream zip, String name, String body) {
+        try {
+            zip.putNextEntry(new ZipEntry(name));
+            zip.write(body.getBytes(StandardCharsets.UTF_8));
+            zip.closeEntry();
+        } catch (IOException exception) {
+            throw new UncheckedIOException(exception);
+        }
+    }
+}

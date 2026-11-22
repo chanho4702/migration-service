@@ -194,6 +194,40 @@ public final class ZipPartReader {
         return new VerifyingInputStream(decoded, locator.size(), locator.crc32());
     }
 
+    /**
+     * 좌표의 로컬 헤더에서 엔트리 이름을 읽는다(원장에 경로를 따로 싣지 않으려고 — 좌표만 있으면 된다).
+     * 이름 해석 규칙은 중앙 디렉터리와 같다(UTF-8 플래그 → 0x7075 → 엄격 UTF-8 → CP437).
+     */
+    public String localName(ZipEntryLocator locator) throws IOException {
+        if (locator.part() != part || locator.localHeaderOffset() < 0 || locator.localHeaderOffset() + 30 > size) {
+            throw new NotionExportException(ARCHIVE_CORRUPT, "part " + part + " local offset out of range");
+        }
+        ByteBuffer local = readFully(locator.localHeaderOffset(), 30);
+        if (local.getInt(0) != LOCAL_SIG) {
+            throw new NotionExportException(ARCHIVE_CORRUPT, "part " + part + " local header @" + locator.localHeaderOffset());
+        }
+        int flags = Short.toUnsignedInt(local.getShort(6));
+        int nameLength = Short.toUnsignedInt(local.getShort(26));
+        int extraLength = Short.toUnsignedInt(local.getShort(28));
+        if (nameLength > limits.maxNameBytes()) {
+            throw new NotionExportException(ARCHIVE_LIMIT_EXCEEDED, "part " + part + " name length " + nameLength);
+        }
+        ByteBuffer rest = readFully(locator.localHeaderOffset() + 30, nameLength + extraLength);
+        byte[] nameBytes = new byte[nameLength];
+        rest.get(nameBytes);
+        ByteBuffer extra = rest.slice().order(ByteOrder.LITTLE_ENDIAN);
+        if ((flags & 0x0800) != 0) {
+            return new String(nameBytes, StandardCharsets.UTF_8);
+        }
+        ByteBuffer unicodePath = findExtra(extra, 0x7075);
+        if (unicodePath != null && unicodePath.remaining() > 5) {
+            unicodePath.position(unicodePath.position() + 5);
+            return new String(bytes(unicodePath), StandardCharsets.UTF_8);
+        }
+        String strict = strictUtf8(nameBytes);
+        return strict != null ? strict : new String(nameBytes, CP437);
+    }
+
     private void guard(String name, long uncompressed, long compressed, int method, boolean encrypted) {
         if (encrypted) {
             throw new NotionExportException(ARCHIVE_UNSUPPORTED, "part " + part + " encrypted entry");

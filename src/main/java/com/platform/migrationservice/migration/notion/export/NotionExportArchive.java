@@ -20,7 +20,7 @@ import static com.platform.migrationservice.migration.notion.export.NotionExport
  * <p>엔트리 경로는 파트를 가로질러 한 이름공간이다 — 폴더가 파트 경계에 걸쳐도(앞 파트에 페이지 HTML,
  * 뒤 파트에 그 첨부) 같은 트리로 합쳐진다. 같은 경로가 두 파트에 있으면 앞 순번이 이긴다(색인이 판정).</p>
  */
-public final class NotionExportArchive implements AutoCloseable {
+public final class NotionExportArchive implements NotionArchive {
 
     private final List<NotionExportPart> parts;
     private final List<ZipPartReader> readers;
@@ -75,6 +75,14 @@ public final class NotionExportArchive implements AutoCloseable {
             throw new IllegalArgumentException("unknown part " + locator.part());
         }
         return readers.get(locator.part() - 1).open(locator);
+    }
+
+    @Override
+    public String entryName(ZipEntryLocator locator) throws IOException {
+        if (locator.part() < 1 || locator.part() > readers.size()) {
+            throw new IllegalArgumentException("unknown part " + locator.part());
+        }
+        return readers.get(locator.part() - 1).localName(locator);
     }
 
     /** 매니페스트 sha256 대조(선택). 파트 전체를 한 번 순차로 읽는다. */

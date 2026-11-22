@@ -278,7 +278,7 @@ public class NotionApiClient {
     }
 
     /** 경로 id는 UUID로 검증해 정본화한다 — 응답 값을 경로에 그대로 꽂지 않는다. */
-    static String id(String value) {
+    public static String id(String value) {
         return NotionExportIds.canonical(value)
                 .orElseThrow(() -> new IllegalArgumentException("not a notion id"));
     }
