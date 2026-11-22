@@ -1,5 +1,7 @@
 package com.platform.migrationservice.migration.confluence;
 
+import com.platform.migrationservice.support.TestLedger;
+import org.springframework.jdbc.core.JdbcTemplate;
 import com.platform.migrationservice.migration.MigrationJobService;
 import com.platform.migrationservice.migration.confluence.dc.ConfluenceDcDiscoveryService;
 import com.platform.migrationservice.migration.dto.MigrationDiscoverResponse;
@@ -51,6 +53,7 @@ class ConfluenceDcM3PipelineTest extends WikiImportTestSupport {
     private static final Instant NOW = Instant.parse("2026-09-05T09:00:00Z");
 
     @Autowired MigrationWorker worker;
+    @Autowired JdbcTemplate jdbc;
     @Autowired MigrationJobService migrations;
     @Autowired ConfluenceDcDiscoveryService discovery;
     @Autowired MigrationJobRepository jobs;
@@ -69,12 +72,7 @@ class ConfluenceDcM3PipelineTest extends WikiImportTestSupport {
         dc = new FakeConfluenceDcServer();
         wiki.reset();
         permissions.reset();
-        issues.deleteAllInBatch();
-        payloads.deleteAllInBatch();
-        mappings.deleteAllInBatch();
-        items.deleteAllInBatch();
-        sources.deleteAllInBatch();
-        jobs.deleteAllInBatch();
+        TestLedger.reset(jdbc);
         spaceId = wiki.putSpace("이관 대상");
         permissions.allow(ADMIN, spaceId, SpaceAction.ADMIN);
 

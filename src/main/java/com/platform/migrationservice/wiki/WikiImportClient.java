@@ -268,6 +268,21 @@ public class WikiImportClient implements WikiImportApi {
                 node.path("key").asText(""), node.path("name").asText("")));
     }
 
+    @Override
+    public Optional<StorageInfo> storageInfo(long actorId) {
+        HttpResponse<String> response = call(baseRequest("/storage-info", actorId).GET().build());
+        if (response.statusCode() == 404) {
+            return Optional.empty();
+        }
+        checkStatus(response);
+        JsonNode node = parse(response.body());
+        return Optional.of(new StorageInfo(node.path("writeBackend").asText("UNKNOWN"),
+                node.path("emulator").asBoolean(false), node.path("defaultUploadMode").asText(null),
+                node.hasNonNull("maxAttachmentBytes") ? node.get("maxAttachmentBytes").asLong() : null,
+                node.hasNonNull("revisionKeepCount") ? node.get("revisionKeepCount").asInt() : null,
+                node.hasNonNull("usableBytes") ? node.get("usableBytes").asLong() : null));
+    }
+
     // -- 전송 -------------------------------------------------------
 
     private HttpRequest.Builder baseRequest(String path, long actorId) {
@@ -320,7 +335,15 @@ public class WikiImportClient implements WikiImportApi {
         }
         String message = errorMessage(response.body());
         String path = response.uri().getPath();
-        if (status >= 500 || status == 429) {
+        if (status == 429) {
+            // 위키 import 벌크헤드(D-12)가 꽉 찼다. 시도 횟수를 소모하지 않고 Retry-After만큼 미룬다 —
+            // 이관이 몰려 위키가 스스로를 지키는 중인데 항목이 데드레터가 되면 안 된다.
+            java.time.Duration retryAfter = com.platform.migrationservice.migration.ratelimit.RetryAfter.parse(
+                    response.headers().firstValue("Retry-After"), java.time.Instant.now());
+            log.warn("위키 import API 속도 제한: path={} retryAfter={}", path, retryAfter);
+            throw MigrationStageException.throttled(WikiImportCodes.THROTTLED, retryAfter);
+        }
+        if (status >= 500) {
             log.error("위키 import API 실패(재시도): status={} path={} error={}", status, path, message);
             throw MigrationStageException.retryable(WikiImportCodes.UNAVAILABLE);
         }

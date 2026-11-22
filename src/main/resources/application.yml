@@ -15,10 +15,17 @@ spring:
     url: ${MIGRATION_DB_URL:jdbc:postgresql://localhost:5433/migrationdb}
     username: ${MIGRATION_DB_USERNAME:keycloak}
     password: ${MIGRATION_DB_PASSWORD:keycloak}
+    hikari:
+      # 워커 풀 합(메타 16 + 바이트 8 + 쓰기 8) + 정비·API 8 (S-21). 풀을 키우면 이 값도 같이 올린다.
+      maximum-pool-size: ${MIGRATION_DB_POOL_SIZE:40}
   jpa:
     hibernate:
       ddl-auto: validate
     open-in-view: false
+    properties:
+      hibernate:
+        # 원장은 job_id LIST 파티션 테이블이다(V3). validate가 부모를 "PARTITIONED TABLE"로 보고 못 찾는 일을 막는다.
+        hbm2ddl.extra_physical_table_types: PARTITIONED TABLE
   flyway:
     enabled: true
   security:
@@ -61,16 +68,32 @@ platform:
       internal-token: ${WIKI_INTERNAL_TOKEN:}
       connect-timeout: ${WIKI_IMPORT_CONNECT_TIMEOUT:PT10S}
       request-timeout: ${WIKI_IMPORT_REQUEST_TIMEOUT:PT60S}
-    # 첨부 바이트를 위키로 올리기 전에 잠시 두는 자리. 컨테이너에서는 볼륨을 붙인다 —
-    # 재시작으로 사라지면 다음 시도가 원본에서 같은 파일을 다시 내려받는다.
+    # 첨부 바이트를 위키로 올리기 전에 잠시 두는 자리 + 단계 산출물(payloads/, gzip). 컨테이너에서는 볼륨을 붙인다.
     staging-dir: ${MIGRATION_STAGING_DIR:./data/migration-staging}
+    # 엔진이 스테이징에 쓰는 바이트 상한(기본 50GB). 넘거나 디스크 90%면 바이트 전송 claim을 멈춘다(S-32~S-34).
+    staging-max-bytes: ${MIGRATION_STAGING_MAX_BYTES:53687091200}
+    # 아카이브 원본 마운트 루트(읽기 전용). 사용자는 이 아래 상대경로로만 원본을 고른다.
+    source-dir: ${MIGRATION_SOURCE_DIR:/data/migration-source}
+    # 원본 자격증명 암호화 키(AES-256-GCM, 용도별 시크릿 — N5). "신,구" 쉼표 목록이면 회전.
+    # 비어 있으면 토큰이 필요한 잡을 만들 수 없다(평문 폴백 없음, C-8).
+    secret-key: ${MIGRATION_SECRET_KEY:}
+    # 이슈 상세 행은 (잡, 심각도, 코드)마다 이만큼만 남기고 나머지는 집계로만 센다(S-16).
+    issue-sample-limit: ${MIGRATION_ISSUE_SAMPLE_LIMIT:1000}
     dc:
       page-size: ${MIGRATION_DC_PAGE_SIZE:100}
       max-attachment-bytes: ${MIGRATION_MAX_ATTACHMENT_BYTES:104857600}
       history-versions: ${MIGRATION_HISTORY_VERSIONS:10}
       max-history-version-bytes: ${MIGRATION_MAX_HISTORY_VERSION_BYTES:2097152}
+      # 원본 DC 예산(초당 요청, 노드 전체 합). 잡 옵션 sourceRateLimit으로 원본별로 바꾼다(상한 200).
+      rate-limit: ${MIGRATION_DC_RATE_LIMIT:20}
     worker:
       enabled: ${MIGRATION_WORKER_ENABLED:true}
+      # lease는 하트비트(lease/3)가 연장한다 — 노드가 죽었을 때 회수까지 걸리는 시간이다.
+      lease: ${MIGRATION_WORKER_LEASE:PT2M}
+      max-attempts: ${MIGRATION_WORKER_MAX_ATTEMPTS:8}
+      meta-threads: ${MIGRATION_WORKER_META_THREADS:16}
+      bytes-threads: ${MIGRATION_WORKER_BYTES_THREADS:8}
+      write-threads: ${MIGRATION_WORKER_WRITE_THREADS:8}
 
 # Actuator — 내부망 전용. 게이트웨이 관리자 대시보드(/api/platform/health)가 20초 캐시로 프로브한다.
 # health·info·prometheus만 노출하고(SecurityConfig에서 이 셋만 permitAll — prometheus는 Alloy가 도커 내부망에서

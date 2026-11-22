@@ -1,5 +1,7 @@
 package com.platform.migrationservice.migration;
 
+import com.platform.migrationservice.support.TestLedger;
+import org.springframework.jdbc.core.JdbcTemplate;
 import com.platform.migrationservice.migration.model.MigrationIssue;
 import com.platform.migrationservice.migration.model.MigrationIssueSeverity;
 import com.platform.migrationservice.migration.model.MigrationItem;
@@ -21,18 +23,25 @@ import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.test.context.ActiveProfiles;
 
+import com.platform.migrationservice.migration.ledger.ClaimedItem;
+import com.platform.migrationservice.migration.ledger.MigrationLedger;
+
 import java.time.Instant;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @DataJpaTest
 @ActiveProfiles("test")
+@org.springframework.context.annotation.Import({MigrationLedger.class,
+        com.platform.migrationservice.migration.secret.MigrationSecretCipher.class})
 class MigrationCheckpointRepositoryTest {
 
     private static final String CHECKSUM = "a".repeat(64);
 
     @Autowired MigrationIssueRepository issues;
+    @Autowired JdbcTemplate jdbc;
     @Autowired MigrationObjectMappingRepository mappings;
     @Autowired MigrationItemRepository items;
     @Autowired MigrationJobRepository jobs;
@@ -44,17 +53,19 @@ class MigrationCheckpointRepositoryTest {
     private static final long SPACE_ID = 4242L;
     private static final long PAGE_ID = 90001L;
 
-    private int claim(Long itemId, String claimToken, Instant now) {
-        return items.claim(itemId, "worker-a", claimToken, now.plusSeconds(300), now,
-                MigrationItemStatus.RUNNING, MigrationItemStatus.PENDING, MigrationItemStatus.RETRY_WAIT);
+    @Autowired MigrationLedger ledger;
+    @Autowired jakarta.persistence.EntityManager em;
+
+    /** 원장 claim(SKIP LOCKED 네이티브 SQL). 영속성 컨텍스트를 비워 다음 조회가 DB 값을 읽게 한다. */
+    private Optional<ClaimedItem> claim(Long jobId, Instant now) {
+        Optional<ClaimedItem> claimed = ledger.claimAnyLane(jobId, "worker-a", now.plusSeconds(300), now);
+        em.clear();
+        return claimed;
     }
 
     @BeforeEach
     void clean() {
-        issues.deleteAllInBatch();
-        mappings.deleteAllInBatch();
-        items.deleteAllInBatch();
-        jobs.deleteAllInBatch();
+        TestLedger.reset(jdbc);
     }
 
     @Test
@@ -69,11 +80,12 @@ class MigrationCheckpointRepositoryTest {
 
         job.start(startedAt);
         jobs.saveAndFlush(job);
-        assertThat(claim(item.getId(), "token-1", startedAt)).isEqualTo(1);
+        ClaimedItem first = claim(job.getId(), startedAt).orElseThrow();
+        assertThat(first.id()).isEqualTo(item.getId());
 
         MigrationItem running = items.findById(item.getId()).orElseThrow();
         assertThat(running.getClaimedBy()).isEqualTo("worker-a");
-        assertThat(running.getClaimToken()).isEqualTo("token-1");
+        assertThat(running.getClaimToken()).isEqualTo(first.claimToken());
         running.scheduleRetry("NOTION_RATE_LIMITED", retryAt);
         items.saveAndFlush(running);
 
@@ -88,8 +100,8 @@ class MigrationCheckpointRepositoryTest {
                 .extracting(MigrationJob::getId).containsExactly(job.getId());
 
         // 재시도 시각 전에는 아무도 집지 못한다.
-        assertThat(claim(item.getId(), "token-2", retryAt.minusSeconds(1))).isZero();
-        assertThat(claim(item.getId(), "token-3", retryAt)).isEqualTo(1);
+        assertThat(claim(job.getId(), retryAt.minusSeconds(1))).isEmpty();
+        assertThat(claim(job.getId(), retryAt)).isPresent();
 
         MigrationItem retried = items.findById(item.getId()).orElseThrow();
         retried.completeStage(MigrationStage.NORMALIZE);

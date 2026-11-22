@@ -1,5 +1,7 @@
 package com.platform.migrationservice.migration;
 
+import com.platform.migrationservice.support.TestLedger;
+import org.springframework.jdbc.core.JdbcTemplate;
 import com.platform.migrationservice.migration.model.MigrationItem;
 import com.platform.migrationservice.migration.model.MigrationItemStatus;
 import com.platform.migrationservice.migration.model.MigrationJob;
@@ -58,6 +60,7 @@ class MigrationWorkerTest {
     private static final Instant T0 = Instant.parse("2026-08-18T09:00:00Z");
 
     @Autowired MigrationWorker worker;
+    @Autowired JdbcTemplate jdbc;
     @Autowired MigrationWorkerService workerService;
     @Autowired MigrationStageHandlerRegistry registry;
     @Autowired ProgrammableStages stages;
@@ -76,10 +79,7 @@ class MigrationWorkerTest {
     @BeforeEach
     void setUp() {
         stages.reset();
-        issues.deleteAllInBatch();
-        mappings.deleteAllInBatch();
-        items.deleteAllInBatch();
-        jobs.deleteAllInBatch();
+        TestLedger.reset(jdbc);
     }
 
     @Test

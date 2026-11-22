@@ -7,7 +7,6 @@ import com.platform.common.error.ServiceUnavailableException;
 import com.platform.migrationservice.migration.confluence.dc.ConfluenceDcClient;
 import com.platform.migrationservice.migration.confluence.dc.ConfluenceDcCodes;
 import com.platform.migrationservice.migration.confluence.dc.ConfluenceDcCredentials;
-import com.platform.migrationservice.migration.confluence.dc.ConfluenceDcDiscoveryService;
 import com.platform.migrationservice.migration.confluence.dc.ConfluenceSpaceProbe;
 import com.platform.migrationservice.migration.confluence.link.MigrationLinkFixupService;
 import com.platform.migrationservice.migration.dto.ConfluenceDcProbeRequest;
@@ -45,6 +44,20 @@ import com.platform.migrationservice.permission.PermissionClient;
 import com.platform.migrationservice.permission.SpaceAction;
 import com.platform.migrationservice.wiki.WikiImportApi;
 import com.platform.migrationservice.wiki.WikiImportCodes;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.platform.migrationservice.migration.discovery.MigrationDiscoveryRunner;
+import com.platform.migrationservice.migration.dto.MigrationJobOptionsRequest;
+import com.platform.migrationservice.migration.dto.MigrationLocationRequest;
+import com.platform.migrationservice.migration.dto.MigrationSpaceMappingRequest;
+import com.platform.migrationservice.migration.ledger.MigrationCounters;
+import com.platform.migrationservice.migration.model.MigrationDiscoveryState;
+import com.platform.migrationservice.migration.model.MigrationJobOptions;
+import com.platform.migrationservice.migration.model.MigrationSpaceMapping;
+import com.platform.migrationservice.migration.ratelimit.SourceRateLimiter;
+import com.platform.migrationservice.migration.repository.MigrationSpaceMappingRepository;
+import com.platform.migrationservice.migration.secret.MigrationSecretCipher;
+import com.platform.migrationservice.migration.source.MigrationSourcePaths;
 import lombok.RequiredArgsConstructor;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Limit;
@@ -79,6 +92,9 @@ public class MigrationJobService {
     /** 실패 항목 표의 한 페이지 크기. */
     public static final int ITEM_PAGE_SIZE = 50;
 
+    /** 보고서에 싣는 데드레터 상한. 전량은 항목 API로 본다. */
+    public static final int REPORT_DEAD_LETTER_LIMIT = 500;
+
     private final MigrationJobRepository jobs;
     private final MigrationItemRepository items;
     private final MigrationIssueRepository issues;
@@ -87,8 +103,14 @@ public class MigrationJobService {
     private final WikiImportApi wiki;
     private final PermissionClient permissions;
     private final ConfluenceDcClient dcClient;
-    private final ConfluenceDcDiscoveryService discovery;
+    private final MigrationDiscoveryRunner discovery;
     private final MigrationLinkFixupService linkFixup;
+    private final MigrationCounters counters;
+    private final MigrationSecretCipher secrets;
+    private final MigrationSpaceMappingRepository spaceMappings;
+    private final MigrationSourcePaths sourcePaths;
+    private final SourceRateLimiter rateLimiter;
+    private final ObjectMapper json;
 
     /**
      * 원본에 붙을 수 있는지 확인한다. 여기서만 stage 코드를 HTTP 상태로 바꾼다 — worker 밖에서
@@ -113,73 +135,227 @@ public class MigrationJobService {
     public MigrationJobResponse create(long userId, MigrationJobCreateRequest req) {
         requireTargetSpace(userId, req.targetSpaceId());
         requireAdmin(userId, req.targetSpaceId());
-        ConfluenceDcCredentials credentials = req.source() == null ? null
-                : new ConfluenceDcCredentials(req.source().baseUrl(), req.source().spaceKey(),
-                        req.source().token());
-        if (req.provider() == MigrationProvider.CONFLUENCE_DC && credentials == null) {
-            throw new IllegalArgumentException("원본 컨플루언스 접속 정보가 필요합니다");
+        SourceSpec spec = sourceSpec(req);
+        if (spec.secret() != null && !secrets.isConfigured()) {
+            // 평문 폴백이 없다(C-8) — 키 없이 토큰을 받아 두면 DB와 백업에 평문이 남는다.
+            throw new ServiceUnavailableException(
+                    "이관 비밀 키(MIGRATION_SECRET_KEY)가 설정되지 않아 원본 자격증명을 저장할 수 없습니다 — 운영자에게 문의하세요");
         }
-        // 원본 주소의 호스트가 곧 인스턴스 식별자다 — 관리자에게 같은 값을 두 번 묻지 않는다.
-        String instanceId = req.sourceInstanceId() == null || req.sourceInstanceId().isBlank()
-                ? (credentials == null ? null : credentials.instanceId())
-                : req.sourceInstanceId();
-        if (instanceId == null || instanceId.isBlank()) {
-            throw new IllegalArgumentException("원본 인스턴스 식별자가 필요합니다");
+        List<MigrationSpaceMappingRequest> mappings = req.spaceMappings() == null ? List.of() : req.spaceMappings();
+        boolean needsGlobal = false;
+        for (MigrationSpaceMappingRequest mapping : mappings) {
+            if (mapping.targetSpaceId() != null) {
+                requireTargetSpace(userId, mapping.targetSpaceId());
+                requireAdmin(userId, mapping.targetSpaceId());
+            } else if (mapping.createSpace() != null) {
+                needsGlobal = true;
+            } else {
+                throw new IllegalArgumentException("스페이스 매핑에 대상이 없습니다: " + mapping.sourceSpaceKey());
+            }
         }
-        MigrationJob job = jobs.save(MigrationJob.create(req.provider(), instanceId,
-                req.targetSpaceId(), userId, req.mode()));
-        if (credentials != null) {
-            sources.save(MigrationSource.of(job.getId(), credentials.baseUrl(),
-                    credentials.spaceKey(), credentials.token()));
+        if (needsGlobal) {
+            requireGlobalAdmin(userId);
+        }
+        MigrationJob job = MigrationJob.create(req.provider(), spec.instanceId(), req.targetSpaceId(), userId,
+                req.mode());
+        job.applyOptions(options(req).toJson());
+        job = jobs.save(job);
+        if (spec.dc() != null) {
+            sources.save(MigrationSource.of(job.getId(), spec.dc().baseUrl(), spec.dc().spaceKey(), spec.dc().token()));
+            if (req.options() != null && req.options().sourceRateLimit() != null) {
+                rateLimiter.setBudget(ConfluenceDcClient.sourceRef(spec.dc()), req.options().sourceRateLimit());
+            }
+        } else if (spec.configJson() != null || spec.secret() != null) {
+            sources.save(MigrationSource.ofConfig(job.getId(), spec.configJson(), spec.secret()));
+        }
+        for (MigrationSpaceMappingRequest mapping : mappings) {
+            spaceMappings.save(MigrationSpaceMapping.of(job.getId(), mapping.sourceSpaceKey(), mapping.targetSpaceId(),
+                    mapping.createSpace() == null ? null : mapping.createSpace().key(),
+                    mapping.createSpace() == null ? null : mapping.createSpace().name()));
         }
         return MigrationJobResponse.from(job, 0);
     }
 
-    /** 원본 트리를 훑어 처리 대기열을 채운다. 이미 담긴 항목은 건너뛰므로 다시 눌러도 안전하다. */
+    private record SourceSpec(String instanceId, ConfluenceDcCredentials dc, String configJson, String secret) {
+    }
+
+    /** 공급자별 원본 입력을 검증하고 저장할 모양(설정 JSON + 비밀)으로 나눈다. */
+    private SourceSpec sourceSpec(MigrationJobCreateRequest req) {
+        String explicit = req.sourceInstanceId() == null || req.sourceInstanceId().isBlank()
+                ? null : req.sourceInstanceId().trim();
+        switch (req.provider()) {
+            case CONFLUENCE_DC -> {
+                if (req.source() == null) {
+                    throw new IllegalArgumentException("원본 컨플루언스 접속 정보가 필요합니다");
+                }
+                ConfluenceDcCredentials credentials = new ConfluenceDcCredentials(req.source().baseUrl(),
+                        req.source().spaceKey(), req.source().token());
+                // 원본 주소의 호스트가 곧 인스턴스 식별자다 — 관리자에게 같은 값을 두 번 묻지 않는다.
+                return new SourceSpec(explicit == null ? credentials.instanceId() : explicit, credentials,
+                        null, credentials.token());
+            }
+            case CONFLUENCE_ARCHIVE, NOTION_EXPORT -> {
+                MigrationLocationRequest location = req.location();
+                if (location == null) {
+                    throw new IllegalArgumentException("원본 아카이브 위치(서버 경로 또는 S3 URI)가 필요합니다");
+                }
+                if (explicit == null) {
+                    throw new IllegalArgumentException(
+                            "원본 인스턴스 식별자가 필요합니다 — 원본 사이트 주소의 호스트(예: wiki.example.com)를 넣으세요");
+                }
+                ObjectNode config = json.createObjectNode();
+                ObjectNode loc = config.putObject("location");
+                loc.put("kind", location.kind().name());
+                if (location.kind() == MigrationLocationRequest.Kind.MOUNT) {
+                    if (location.path() == null || location.path().isBlank()) {
+                        throw new IllegalArgumentException("서버 경로를 선택하세요");
+                    }
+                    loc.put("path", sourcePaths.relativize(sourcePaths.resolve(location.path())));
+                } else {
+                    if (location.uri() == null || !location.uri().startsWith("s3://")
+                            || location.uri().length() <= "s3://".length()) {
+                        throw new IllegalArgumentException("S3 위치는 s3://버킷/키 형식이어야 합니다");
+                    }
+                    loc.put("uri", location.uri());
+                }
+                if (location.parts() != null && !location.parts().isEmpty()) {
+                    var parts = loc.putArray("parts");
+                    for (MigrationLocationRequest.Part part : location.parts()) {
+                        ObjectNode node = parts.addObject();
+                        if (part.path() != null) {
+                            node.put("path", sourcePaths.relativize(sourcePaths.resolve(part.path())));
+                        }
+                        if (part.uri() != null) {
+                            node.put("uri", part.uri());
+                        }
+                        if (part.sizeBytes() != null) {
+                            node.put("sizeBytes", part.sizeBytes());
+                        }
+                        if (part.sha256() != null) {
+                            node.put("sha256", part.sha256());
+                        }
+                    }
+                }
+                String secret = null;
+                if (location.credentials() != null) {
+                    try {
+                        secret = json.writeValueAsString(location.credentials());
+                    } catch (Exception e) {
+                        throw new IllegalArgumentException("S3 자격증명 형식이 올바르지 않습니다");
+                    }
+                }
+                return new SourceSpec(explicit, null, config.toString(), secret);
+            }
+            case NOTION -> {
+                if (explicit == null) {
+                    throw new IllegalArgumentException("원본 인스턴스 식별자(노션 워크스페이스 id)가 필요합니다");
+                }
+                if (req.notion() == null) {
+                    // 토큰 없는 노션 잡 — 항목을 관리 API로 직접 넣는 예전 방식(발견기 없이). W8이 토큰 경로를 쓴다.
+                    return new SourceSpec(explicit, null, null, null);
+                }
+                ObjectNode config = json.createObjectNode();
+                var roots = config.putArray("rootPageIds");
+                if (req.notion().rootPageIds() != null) {
+                    req.notion().rootPageIds().forEach(roots::add);
+                }
+                return new SourceSpec(explicit, null, config.toString(), req.notion().token());
+            }
+            default -> throw new IllegalArgumentException("지원하지 않는 원본입니다: " + req.provider());
+        }
+    }
+
+    private static MigrationJobOptions options(MigrationJobCreateRequest req) {
+        MigrationJobOptions defaults = MigrationJobOptions.defaults();
+        MigrationJobOptionsRequest o = req.options();
+        if (o == null) {
+            return defaults;
+        }
+        if (o.sourceRateLimit() != null && req.provider() == MigrationProvider.NOTION && o.sourceRateLimit() > 3) {
+            throw new IllegalArgumentException("노션 API 원본 예산은 초당 3회를 넘길 수 없습니다");
+        }
+        return new MigrationJobOptions(
+                o.historyVersions() == null ? defaults.historyVersions() : o.historyVersions(),
+                o.attachmentVersions() == null ? defaults.attachmentVersions() : o.attachmentVersions().name(),
+                o.deferIndexing() == null ? defaults.deferIndexing() : o.deferIndexing(),
+                o.propagateDeletes() == null ? defaults.propagateDeletes() : o.propagateDeletes().name(),
+                o.forgetCredentials() == null ? defaults.forgetCredentials() : o.forgetCredentials(),
+                o.sourceRateLimit());
+    }
+
+    /**
+     * 원본 발견을 시작한다(비동기, 감사 S-24). 이미 도는 중이면 새로 시작하지 않는다(멱등). 응답의 세 수는
+     * 지금까지 원장에 담긴 수이고, 진행은 상태 API로 본다. 게이트웨이 10초 타임아웃에 걸리지 않는다.
+     */
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public MigrationDiscoverResponse discover(long userId, long jobId, Instant now) {
         MigrationJob job = requireJob(userId, jobId);
-        if (job.getProvider() != MigrationProvider.CONFLUENCE_DC) {
-            throw new ConflictException("이 작업은 컨플루언스 DC 원본이 아닙니다");
-        }
         if (job.getStatus() != MigrationJobStatus.PENDING) {
             throw new ConflictException("이미 시작된 job에는 원본을 추가할 수 없습니다: " + job.getStatus());
         }
-        try {
-            return discovery.discover(jobId, now);
-        } catch (MigrationStageException e) {
-            throw toApiFailure(e, null);
+        if (job.getProvider() == MigrationProvider.CONFLUENCE_DC && !sources.existsById(jobId)) {
+            throw new ConflictException("이 작업에는 원본 정보가 없습니다");
         }
+        MigrationDiscoveryState state = discovery.request(jobId, now);
+        int total = (int) Math.min(Integer.MAX_VALUE, counters.read(jobId).total("PAGE"));
+        return new MigrationDiscoverResponse(total, 0, 0, state.name());
     }
 
     /** 관리자 목록 — 최신순. 원본 토큰은 실리지 않는다. */
     @Transactional(readOnly = true)
     public List<MigrationJobSummary> list(long userId) {
         requireGlobalAdmin(userId);
-        return jobs.findAllByOrderByIdDesc(Limit.of(JOB_LIST_SIZE)).stream()
-                .map(job -> MigrationJobSummary.from(job, sources.findById(job.getId()).orElse(null)))
-                .toList();
+        List<MigrationJob> latest = jobs.findAllByOrderByIdDesc(Limit.of(JOB_LIST_SIZE));
+        // 원본은 한 번에 읽는다(N+1 제거, S-20).
+        Map<Long, MigrationSource> byJob = new java.util.HashMap<>();
+        sources.findAllById(latest.stream().map(MigrationJob::getId).toList())
+                .forEach(source -> byJob.put(source.getJobId(), source));
+        return latest.stream().map(job -> MigrationJobSummary.from(job, byJob.get(job.getId()))).toList();
+    }
+
+    /**
+     * 항목 표. {@code after}가 있으면 키셋(다음 묶음은 nextAfter로), 없으면 예전 page 번호 방식이다 —
+     * page 방식도 총계는 집계에서 읽고(count(*) 없음), 페이지 안은 id 키셋으로 건너뛴다.
+     */
+    @Transactional(readOnly = true)
+    public MigrationItemPageResponse listItems(long userId, long jobId, MigrationItemStatus status,
+                                               MigrationStage stage, int page) {
+        return listItems(userId, jobId, status, stage, null, null, ITEM_PAGE_SIZE, page);
     }
 
     @Transactional(readOnly = true)
     public MigrationItemPageResponse listItems(long userId, long jobId, MigrationItemStatus status,
-                                               MigrationStage stage, int page) {
+                                               MigrationStage stage, String code, Long after, int limit, int page) {
         requireJob(userId, jobId);
-        int pageNumber = Math.max(page, 0);
-        org.springframework.data.domain.Page<MigrationItem> found = items.findFiltered(jobId, status, stage,
-                PageRequest.of(pageNumber, ITEM_PAGE_SIZE));
-        return new MigrationItemPageResponse(
-                found.getContent().stream().map(MigrationItemResponse::from).toList(),
-                pageNumber, ITEM_PAGE_SIZE, found.getTotalElements());
+        int size = Math.max(1, Math.min(limit, 500));
+        MigrationCounters.Snapshot snapshot = counters.read(jobId);
+        long total = code != null ? -1 : snapshot.rows().stream()
+                .filter(r -> r.kind().equals("PAGE"))
+                .filter(r -> status == null || r.status() == status)
+                .filter(r -> stage == null || r.stage().equals(stage.name()))
+                .mapToLong(MigrationCounters.Row::n).sum();
+        List<MigrationItem> found;
+        int pageNumber;
+        if (after != null) {
+            found = items.findKeyset(jobId, after, status, stage, code, org.springframework.data.domain.Limit.of(size));
+            pageNumber = -1;
+        } else {
+            pageNumber = Math.max(page, 0);
+            found = items.findFiltered(jobId, status, stage, PageRequest.of(pageNumber, size));
+        }
+        Long nextAfter = found.size() == size ? found.get(found.size() - 1).getId() : null;
+        return new MigrationItemPageResponse(found.stream().map(MigrationItemResponse::from).toList(),
+                pageNumber, size, total, nextAfter);
     }
 
     @Transactional(readOnly = true)
     public MigrationJobDetailResponse detail(long userId, long jobId) {
         MigrationJob job = requireJob(userId, jobId);
+        MigrationCounters.Snapshot snapshot = counters.read(jobId);
         return MigrationJobDetailResponse.of(
-                MigrationJobResponse.from(job, items.countByJobId(jobId)),
+                MigrationJobResponse.from(job, snapshot.total("PAGE")),
                 sources.findById(jobId).map(MigrationSourceSummary::from).orElse(null),
-                new MigrationJobCounts(statusCounts(jobId), stageCounts(jobId)),
+                new MigrationJobCounts(statusCounts(snapshot), stageCounts(snapshot)),
                 issues.findByJobIdAndItemIdIsNullOrderByIdAsc(jobId).stream()
                         .map(MigrationJobIssueResponse::from)
                         .toList());
@@ -198,8 +374,7 @@ public class MigrationJobService {
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public MigrationLinkFixupResponse rerunLinkFixup(long userId, long jobId) {
         MigrationJob job = requireJob(userId, jobId);
-        if (job.getStatus() != MigrationJobStatus.COMPLETED
-                && job.getStatus() != MigrationJobStatus.FAILED) {
+        if (!job.getStatus().isTerminal() || job.getStatus() == MigrationJobStatus.CANCELLED) {
             throw new ConflictException("끝난 작업에만 링크 정리를 다시 돌릴 수 있습니다: " + job.getStatus());
         }
         MigrationLinkFixupService.Result result = linkFixup.run(jobId);
@@ -240,10 +415,12 @@ public class MigrationJobService {
         if (job.getStatus() != MigrationJobStatus.PENDING) {
             throw new ConflictException("이미 시작된 job입니다: " + job.getStatus());
         }
-        long itemCount = items.countByJobId(jobId);
+        if (job.getDiscoveryState() == MigrationDiscoveryState.RUNNING) {
+            throw new ConflictException("원본 발견이 아직 진행 중입니다 — 끝난 뒤 시작하세요");
+        }
+        long itemCount = counters.read(jobId).total("PAGE");
         if (itemCount == 0) {
             // 항목 0으로 시작하면 job이 즉시 COMPLETED로 마감돼 "성공적으로 아무것도 안 옮겼다"가 된다.
-            // 발견을 건너뛴 실수를 성공으로 보고하는 것이 최악이라 여기서 막는다.
             throw new IllegalArgumentException(MIGRATION_NOTHING_DISCOVERED);
         }
         job.start(now);
@@ -252,35 +429,95 @@ public class MigrationJobService {
 
     public MigrationJobResponse cancel(long userId, long jobId, Instant now) {
         MigrationJob job = lockJob(userId, jobId);
-        if (job.getStatus() != MigrationJobStatus.PENDING && job.getStatus() != MigrationJobStatus.RUNNING) {
+        if (job.getStatus() != MigrationJobStatus.PENDING && job.getStatus() != MigrationJobStatus.RUNNING
+                && job.getStatus() != MigrationJobStatus.PAUSED) {
             throw new ConflictException("이미 종료된 job입니다: " + job.getStatus());
         }
         job.cancel(now);
-        return MigrationJobResponse.from(job, items.countByJobId(jobId));
+        forgetCredentialsIfRequested(job, now);
+        return MigrationJobResponse.from(job, counters.read(jobId).total("PAGE"));
+    }
+
+    /** 일시정지(전환일 운영). 진행 중이던 항목은 끝까지 가고 새로 집지 않는다. */
+    public MigrationJobResponse pause(long userId, long jobId) {
+        MigrationJob job = lockJob(userId, jobId);
+        if (job.getStatus() != MigrationJobStatus.RUNNING) {
+            throw new ConflictException("실행 중인 작업만 일시정지할 수 있습니다: " + job.getStatus());
+        }
+        job.pause();
+        return MigrationJobResponse.from(job, counters.read(jobId).total("PAGE"));
+    }
+
+    public MigrationJobResponse resume(long userId, long jobId) {
+        MigrationJob job = lockJob(userId, jobId);
+        if (job.getStatus() != MigrationJobStatus.PAUSED) {
+            throw new ConflictException("일시정지된 작업만 재개할 수 있습니다: " + job.getStatus());
+        }
+        job.resume();
+        return MigrationJobResponse.from(job, counters.read(jobId).total("PAGE"));
+    }
+
+    /**
+     * 실행 시작(E-1 {@code POST /{id}/runs}). FULL은 {@link #start}와 같다. DELTA는 W6에서 붙는다.
+     */
+    public MigrationJobResponse run(long userId, long jobId, String type, Instant now) {
+        if (type == null || type.equalsIgnoreCase("FULL")) {
+            return start(userId, jobId, now);
+        }
+        if (type.equalsIgnoreCase("DELTA")) {
+            requireJob(userId, jobId);
+            throw new ConflictException("델타 실행은 아직 지원하지 않습니다");
+        }
+        throw new IllegalArgumentException("실행 종류는 FULL 또는 DELTA입니다");
+    }
+
+    /** 잡이 끝났거나 취소되면 원본 자격증명을 파기한다(옵션 forgetCredentials, 기본 true, C-8). */
+    public void forgetCredentialsIfRequested(MigrationJob job, Instant now) {
+        if (!MigrationJobOptions.parse(job.getOptionsJson()).forgetCredentials()) {
+            return;
+        }
+        sources.findById(job.getId()).ifPresent(source -> {
+            if (source.forgetCredentials(now)) {
+                sources.save(source);
+            }
+        });
     }
 
     @Transactional(readOnly = true)
     public MigrationJobResponse get(long userId, long jobId) {
         MigrationJob job = requireJob(userId, jobId);
-        return MigrationJobResponse.from(job, items.countByJobId(jobId));
+        return MigrationJobResponse.from(job, counters.read(jobId).total("PAGE"));
     }
 
     @Transactional(readOnly = true)
     public MigrationReportResponse report(long userId, long jobId) {
         MigrationJob job = requireJob(userId, jobId);
-        Map<String, Long> byStatus = statusCounts(jobId);
-        Map<String, Long> byStage = stageCounts(jobId);
+        MigrationCounters.Snapshot snapshot = counters.read(jobId);
+        Map<String, Long> byStatus = statusCounts(snapshot);
+        Map<String, Long> byStage = stageCounts(snapshot);
         // severity는 문자열 컬럼이라 DB 정렬이 심각도 순이 아니다. 심각한 것부터 보이게 여기서 정렬한다.
         List<MigrationIssueSummary> summaries = issues.summarize(jobId).stream()
                 .sorted(Comparator.comparing((MigrationIssueSummary s) -> s.severity().ordinal()).reversed()
                         .thenComparing(MigrationIssueSummary::code))
                 .toList();
+        // 데드레터는 앞쪽 REPORT_DEAD_LETTER_LIMIT건만 싣는다(S-13) — 전량은 항목 키셋 API(status=DEAD_LETTER)로.
         List<MigrationDeadLetterResponse> deadLetters = items
-                .findByJobIdAndStatusOrderByIdAsc(jobId, MigrationItemStatus.DEAD_LETTER).stream()
+                .findKeyset(jobId, 0L, MigrationItemStatus.DEAD_LETTER, null, null,
+                        org.springframework.data.domain.Limit.of(REPORT_DEAD_LETTER_LIMIT)).stream()
                 .map(MigrationDeadLetterResponse::from)
                 .toList();
-        return new MigrationReportResponse(MigrationJobResponse.from(job, items.countByJobId(jobId)),
+        return new MigrationReportResponse(MigrationJobResponse.from(job, snapshot.total("PAGE")),
                 byStatus, byStage, summaries, deadLetters);
+    }
+
+    /** 다른 서비스(상태·이슈 조회)가 같은 권한 규칙을 쓴다 — 대상 스페이스 ADMIN. */
+    public MigrationJob requireJobAccess(long userId, long jobId) {
+        return requireJob(userId, jobId);
+    }
+
+    /** 전역 관리자 확인(원본 점검·마운트 목록). */
+    public void requireGlobalAdminAccess(long userId) {
+        requireGlobalAdmin(userId);
     }
 
     private MigrationJob requireJob(long userId, long jobId) {
@@ -343,19 +580,21 @@ public class MigrationJobService {
         }
     }
 
-    private Map<String, Long> statusCounts(long jobId) {
+    private static Map<String, Long> statusCounts(MigrationCounters.Snapshot snapshot) {
         Map<String, Long> byStatus = new LinkedHashMap<>();
-        for (MigrationStatusCount count : items.countByStatus(jobId)) {
-            byStatus.put(count.status().name(), count.total());
+        for (MigrationCounters.Row row : snapshot.of("PAGE")) {
+            byStatus.merge(row.status().name(), row.n(), Long::sum);
         }
+        byStatus.values().removeIf(v -> v == 0);
         return byStatus;
     }
 
-    private Map<String, Long> stageCounts(long jobId) {
+    private static Map<String, Long> stageCounts(MigrationCounters.Snapshot snapshot) {
         Map<String, Long> byStage = new LinkedHashMap<>();
-        for (MigrationStageCount count : items.countByStage(jobId)) {
-            byStage.put(count.stage().name(), count.total());
+        for (MigrationCounters.Row row : snapshot.of("PAGE")) {
+            byStage.merge(row.stage(), row.n(), Long::sum);
         }
+        byStage.values().removeIf(v -> v == 0);
         return byStage;
     }
 
@@ -372,6 +611,8 @@ public class MigrationJobService {
                             : "원본 스페이스를 찾을 수 없습니다: " + spaceKey);
             case ConfluenceDcCodes.UNAVAILABLE ->
                     new ServiceUnavailableException("원본 컨플루언스에 연결할 수 없습니다");
+            case ConfluenceDcCodes.THROTTLED ->
+                    new ServiceUnavailableException("원본 컨플루언스가 요청 속도를 제한하고 있습니다 — 잠시 뒤 다시 시도하세요");
             case ConfluenceDcCodes.REDIRECT_REFUSED ->
                     new IllegalArgumentException("원본 주소가 다른 곳으로 넘깁니다 — 최종 주소를 직접 입력하세요");
             default -> new IllegalArgumentException("원본 컨플루언스 응답을 이해할 수 없습니다");

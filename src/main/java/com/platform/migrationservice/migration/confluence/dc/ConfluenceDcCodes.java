@@ -6,6 +6,12 @@ public final class ConfluenceDcCodes {
     /** 429·5xx·네트워크 오류 — 원본이 잠시 못 받는 상태다. 재시도한다. */
     public static final String UNAVAILABLE = "DC_UNAVAILABLE";
 
+    /**
+     * 원본이 속도를 제한했다(429·503). 시도 횟수를 소모하지 않고 Retry-After만큼 미룬다 — 모든 노드가
+     * 같은 원본을 함께 쉰다(S-31).
+     */
+    public static final String THROTTLED = "DC_THROTTLED";
+
     /** 401·403 — 토큰이 없거나 권한이 부족하다. 다시 불러도 같으므로 재시도하지 않는다. */
     public static final String AUTH = "DC_AUTH";
 

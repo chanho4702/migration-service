@@ -45,8 +45,36 @@ public class MigrationJob {
     private MigrationJobMode mode;
 
     @Enumerated(EnumType.STRING)
-    @Column(nullable = false, length = 16)
+    @Column(nullable = false, length = 32)
     private MigrationJobStatus status;
+
+    /** 잡 옵션(JSON, 비밀 없음) — {@link MigrationJobOptions}가 읽는다. null이면 전부 기본값. */
+    @Column(name = "options_json", columnDefinition = "text")
+    private String optionsJson;
+
+    /*
+     * 발견 상태는 읽기 전용 매핑이다 — 쓰는 곳은 MigrationDiscoveryRunner(JDBC) 하나뿐이고, 엔티티 저장이
+     * 오래된 값을 덮어쓰지 않게 insertable/updatable을 끈다.
+     */
+    @Enumerated(EnumType.STRING)
+    @Column(name = "discovery_state", length = 16, insertable = false, updatable = false)
+    private MigrationDiscoveryState discoveryState;
+
+    @Column(name = "discovery_error", length = 128, insertable = false, updatable = false)
+    private String discoveryError;
+
+    @Column(name = "discovery_started_at", insertable = false, updatable = false)
+    private Instant discoveryStartedAt;
+
+    @Column(name = "discovery_finished_at", insertable = false, updatable = false)
+    private Instant discoveryFinishedAt;
+
+    public MigrationDiscoveryState getDiscoveryState() {
+        return discoveryState == null ? MigrationDiscoveryState.IDLE : discoveryState;
+    }
+
+    @Column(name = "payload_purge_after")
+    private Instant payloadPurgeAfter;
 
     @Column(name = "started_at")
     private Instant startedAt;
@@ -78,6 +106,25 @@ public class MigrationJob {
         return job;
     }
 
+    public void applyOptions(String optionsJson) {
+        this.optionsJson = optionsJson;
+    }
+
+    /** 관리자 일시정지(전환일 운영). 진행 중이던 항목은 끝까지 가고, 새로 집지 않는다. */
+    public void pause() {
+        requireStatus(MigrationJobStatus.RUNNING);
+        status = MigrationJobStatus.PAUSED;
+    }
+
+    public void resume() {
+        requireStatus(MigrationJobStatus.PAUSED);
+        status = MigrationJobStatus.RUNNING;
+    }
+
+    public void schedulePayloadPurge(Instant after) {
+        this.payloadPurgeAfter = after;
+    }
+
     public void start(Instant now) {
         requireStatus(MigrationJobStatus.PENDING);
         startedAt = MigrationSourceKey.require(now, "now");
@@ -91,7 +138,8 @@ public class MigrationJob {
     }
 
     public void fail(Instant now) {
-        if (status != MigrationJobStatus.PENDING && status != MigrationJobStatus.RUNNING) {
+        if (status != MigrationJobStatus.PENDING && status != MigrationJobStatus.RUNNING
+                && status != MigrationJobStatus.PAUSED) {
             throw new IllegalStateException("Migration job cannot fail from " + status);
         }
         Instant occurredAt = MigrationSourceKey.require(now, "now");
@@ -103,7 +151,8 @@ public class MigrationJob {
     }
 
     public void cancel(Instant now) {
-        if (status != MigrationJobStatus.PENDING && status != MigrationJobStatus.RUNNING) {
+        if (status != MigrationJobStatus.PENDING && status != MigrationJobStatus.RUNNING
+                && status != MigrationJobStatus.PAUSED) {
             throw new IllegalStateException("Migration job cannot cancel from " + status);
         }
         Instant occurredAt = MigrationSourceKey.require(now, "now");

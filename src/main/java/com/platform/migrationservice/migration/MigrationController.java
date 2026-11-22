@@ -10,6 +10,13 @@ import com.platform.migrationservice.migration.dto.MigrationJobCreateRequest;
 import com.platform.migrationservice.migration.dto.MigrationJobDetailResponse;
 import com.platform.migrationservice.migration.dto.MigrationJobSummary;
 import com.platform.migrationservice.migration.dto.MigrationLinkFixupResponse;
+import com.platform.migrationservice.migration.dto.MigrationArchiveListResponse;
+import com.platform.migrationservice.migration.dto.MigrationBlobPageResponse;
+import com.platform.migrationservice.migration.dto.MigrationIssuesResponse;
+import com.platform.migrationservice.migration.dto.MigrationJobStatusResponse;
+import com.platform.migrationservice.migration.dto.MigrationPreflightRequest;
+import com.platform.migrationservice.migration.dto.MigrationPreflightResponse;
+import com.platform.migrationservice.migration.dto.MigrationRunRequest;
 import com.platform.migrationservice.migration.model.MigrationItemStatus;
 import com.platform.migrationservice.migration.model.MigrationStage;
 import com.platform.migrationservice.migration.report.MigrationJobResponse;
@@ -38,14 +45,34 @@ import io.swagger.v3.oas.annotations.tags.Tag;
 import static com.platform.migrationservice.config.JwtPrincipal.userId;
 
 @Tag(name = "Migrations", description = """
-        컨플루언스 설치형(Server/DC) 원본을 위키로 옮기는 이관 작업의 생성·실행·보고.
-        연결 확인과 작업 목록은 전역 관리자만, 나머지는 대상 스페이스 ADMIN만 부를 수 있다.""")
+        컨플루언스(설치형 REST·XML 백업)·노션(API·내보내기) 원본을 위키로 옮기는 이관 작업의 생성·실행·보고.
+        원본 점검·연결 확인·작업 목록은 전역 관리자만, 나머지는 대상 스페이스 ADMIN만 부를 수 있다.""")
 @RestController
 @RequestMapping("/api/migration")
 @RequiredArgsConstructor
 public class MigrationController {
 
     private final MigrationJobService migrations;
+    private final MigrationJobStatusService statuses;
+    private final MigrationSourceService sourcesService;
+
+    /** 잡 만들기 전 점검 — 스테이징·위키 저장소·원본 접근·아카이브 판별. 차단 항목이 있으면 blocked. */
+    @Operation(summary = "이관 원본·스테이징·위키 저장소를 잡 만들기 전에 점검한다")
+    @PostMapping("/sources/preflight")
+    public MigrationPreflightResponse preflight(@AuthenticationPrincipal Jwt jwt,
+                                                @Valid @RequestBody MigrationPreflightRequest req) {
+        return sourcesService.preflight(userId(jwt), req);
+    }
+
+    /** 서버 마운트 루트(MIGRATION_SOURCE_DIR) 아래 디렉터리·zip 목록. 루트 밖은 400. */
+    @Operation(summary = "서버에 마운트된 원본 디렉터리의 하위 폴더와 zip 파일을 조회한다")
+    @ApiFailures("400")
+    @GetMapping("/sources/archives")
+    public MigrationArchiveListResponse archives(@AuthenticationPrincipal Jwt jwt,
+                                                 @Parameter(description = "루트 기준 상대경로. 비우면 루트")
+                                                 @RequestParam(required = false) String path) {
+        return sourcesService.listArchives(userId(jwt), path);
+    }
 
     /** 연결 확인 — 토큰은 요청 본문으로만 들어오고 응답에는 실리지 않는다. */
     @Operation(summary = "컨플루언스 설치형 원본에 연결되는지 확인한다 — 토큰은 응답에 실리지 않는다")
@@ -82,11 +109,15 @@ public class MigrationController {
         return migrations.enqueue(userId(jwt), jobId, req);
     }
 
-    /** 원본 트리를 훑어 대기열을 채운다. 다시 눌러도 새 항목만 늘어난다(멱등). */
-    @Operation(summary = "원본 트리를 훑어 대기열을 채운다 — 다시 눌러도 새 항목만 늘어난다")
-    // 본문이 없어도 400이 난다 — 원본 응답을 이해할 수 없거나 주소가 다른 곳으로 넘길 때다.
+    /**
+     * 원본 발견을 시작한다(비동기 202). 진행은 GET /{jobId}/status의 discovery로 본다. 다시 눌러도 안전하다 —
+     * 도는 중이면 새로 시작하지 않고, 끝난 뒤면 처음부터 다시 훑되 이미 담긴 항목은 늘지 않는다.
+     */
+    @Operation(summary = "원본 발견을 시작한다 — 비동기이며 진행은 상태 조회로 본다")
+    // 본문이 없어도 400이 난다 — 원본 정보가 잘못됐을 때다.
     @ApiFailures({"400", "409"})
     @PostMapping("/{jobId}/discover")
+    @ResponseStatus(HttpStatus.ACCEPTED)
     public MigrationDiscoverResponse discover(@AuthenticationPrincipal Jwt jwt, @PathVariable long jobId) {
         return migrations.discover(userId(jwt), jobId, Instant.now());
     }
@@ -97,6 +128,60 @@ public class MigrationController {
     @PostMapping("/{jobId}/start")
     public MigrationJobResponse start(@AuthenticationPrincipal Jwt jwt, @PathVariable long jobId) {
         return migrations.start(userId(jwt), jobId, Instant.now());
+    }
+
+    /** 실행 시작. FULL = /start와 같다. DELTA는 W6. */
+    @Operation(summary = "이관 실행을 시작한다(FULL 또는 DELTA)")
+    @ApiFailures("409")
+    @PostMapping("/{jobId}/runs")
+    public MigrationJobResponse run(@AuthenticationPrincipal Jwt jwt, @PathVariable long jobId,
+                                    @Valid @RequestBody MigrationRunRequest req) {
+        return migrations.run(userId(jwt), jobId, req.type().name(), Instant.now());
+    }
+
+    @Operation(summary = "실행 중인 이관 작업을 일시정지한다 — 진행 중이던 항목은 끝까지 간다")
+    @ApiFailures("409")
+    @PostMapping("/{jobId}/pause")
+    public MigrationJobResponse pause(@AuthenticationPrincipal Jwt jwt, @PathVariable long jobId) {
+        return migrations.pause(userId(jwt), jobId);
+    }
+
+    @Operation(summary = "일시정지한 이관 작업을 재개한다")
+    @ApiFailures("409")
+    @PostMapping("/{jobId}/resume")
+    public MigrationJobResponse resume(@AuthenticationPrincipal Jwt jwt, @PathVariable long jobId) {
+        return migrations.resume(userId(jwt), jobId);
+    }
+
+    /** 폴링 전용 — 집계·처리율·ETA·속도 제한·스테이징. 항목 수와 무관하게 가볍다. */
+    @Operation(summary = "이관 작업의 진행 집계·처리율·남은 시간을 조회한다(폴링용)")
+    @GetMapping("/{jobId}/status")
+    public MigrationJobStatusResponse status(@AuthenticationPrincipal Jwt jwt, @PathVariable long jobId) {
+        return statuses.status(userId(jwt), jobId);
+    }
+
+    @Operation(summary = "이관 이슈를 코드별로 집계하고 표본을 키셋으로 조회한다")
+    @GetMapping("/{jobId}/issues")
+    public MigrationIssuesResponse issues(@AuthenticationPrincipal Jwt jwt, @PathVariable long jobId,
+                                          @Parameter(description = "이슈 코드 필터. 비우면 전체 표본")
+                                          @RequestParam(required = false) String code,
+                                          @Parameter(description = "이 id 다음부터(키셋)")
+                                          @RequestParam(required = false) Long after,
+                                          @Parameter(description = "최대 개수(1~500)")
+                                          @RequestParam(defaultValue = "100") int limit) {
+        return statuses.issues(userId(jwt), jobId, code, after, limit);
+    }
+
+    @Operation(summary = "이관 첨부 원장을 상태로 걸러 키셋으로 조회한다")
+    @GetMapping("/{jobId}/blobs")
+    public MigrationBlobPageResponse blobs(@AuthenticationPrincipal Jwt jwt, @PathVariable long jobId,
+                                           @Parameter(description = "상태 필터. 비우면 전부")
+                                           @RequestParam(required = false) MigrationItemStatus status,
+                                           @Parameter(description = "이 id 다음부터(키셋)")
+                                           @RequestParam(required = false) Long after,
+                                           @Parameter(description = "최대 개수(1~500)")
+                                           @RequestParam(defaultValue = "100") int limit) {
+        return statuses.blobs(userId(jwt), jobId, status, after, limit);
     }
 
     @Operation(summary = "진행 중인 이관 작업을 취소한다")
@@ -112,17 +197,23 @@ public class MigrationController {
         return migrations.detail(userId(jwt), jobId);
     }
 
-    /** 실패 항목 표. status·stage는 선택 필터, page는 0부터. */
-    @Operation(summary = "이관 항목을 상태·단계로 걸러 페이지 단위로 조회한다")
+    /** 항목 표. after가 있으면 키셋(nextAfter로 이어 부름), 없으면 page 번호(0부터, 호환). */
+    @Operation(summary = "이관 항목을 상태·단계·오류 코드로 걸러 키셋(또는 페이지)으로 조회한다")
     @GetMapping("/{jobId}/items")
     public MigrationItemPageResponse items(@AuthenticationPrincipal Jwt jwt, @PathVariable long jobId,
                                            @Parameter(description = "항목 상태 필터. 비우면 전부")
                                            @RequestParam(required = false) MigrationItemStatus status,
                                            @Parameter(description = "이관 단계 필터. 비우면 전부")
                                            @RequestParam(required = false) MigrationStage stage,
-                                           @Parameter(description = "0부터 세는 페이지 번호")
+                                           @Parameter(description = "마지막 오류 코드 필터")
+                                           @RequestParam(required = false) String code,
+                                           @Parameter(description = "이 id 다음부터(키셋). 주면 page는 무시")
+                                           @RequestParam(required = false) Long after,
+                                           @Parameter(description = "최대 개수(1~500, 기본 50)")
+                                           @RequestParam(defaultValue = "50") int limit,
+                                           @Parameter(description = "0부터 세는 페이지 번호(호환용)")
                                            @RequestParam(defaultValue = "0") int page) {
-        return migrations.listItems(userId(jwt), jobId, status, stage, page);
+        return migrations.listItems(userId(jwt), jobId, status, stage, code, after, limit, page);
     }
 
     /**

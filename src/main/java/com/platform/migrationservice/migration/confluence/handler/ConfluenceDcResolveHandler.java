@@ -74,6 +74,7 @@ public class ConfluenceDcResolveHandler implements MigrationStageHandler {
     private final MigrationSourceRepository sources;
     private final WikiImportApi wiki;
     private final ObjectMapper objectMapper;
+    private final com.platform.migrationservice.migration.worker.MigrationParentWait parentWait;
 
     @Override
     public MigrationProvider provider() {
@@ -269,9 +270,8 @@ public class ConfluenceDcResolveHandler implements MigrationStageHandler {
     }
 
     /**
-     * 부모는 조상 목록의 마지막 항목이 이미 옮겨졌을 때만 정해진다. 발견이 조상 깊이 순으로
-     * 담으므로 정상 흐름에서는 늘 있고, 없다면 그 조상이 데드레터로 빠졌다는 뜻이다 —
-     * 그때 문서를 버리지 않고 루트에 두는 편이 낫다(트리는 나중에 옮길 수 있다).
+     * 부모는 조상 목록의 마지막 항목이 이미 옮겨졌을 때만 정해진다. 부모가 같은 잡에서 아직 처리 중이면
+     * DEFERRED로 기다리고(최대 24시간), 데드레터·잡 밖·대기 상한 초과면 문서를 버리지 않고 루트에 둔다.
      */
     private Long resolveParent(MigrationStageWork work, JsonNode snapshot,
                                List<MigrationStageIssue> issues) {
@@ -288,6 +288,8 @@ public class ConfluenceDcResolveHandler implements MigrationStageHandler {
                 .map(MigrationObjectMapping::getTargetPageId)
                 .filter(id -> id != null && wiki.getPage(work.requestedBy(), id).isPresent());
         if (parentPageId.isEmpty()) {
+            // 부모가 같은 잡에서 아직 처리 중이면 루트로 떨어뜨리지 않고 기다린다(S-29, 병렬 풀).
+            parentWait.awaitParent(work, parentExternalId);
             issues.add(MigrationStageIssue.warning(ConfluenceDcIssues.PARENT_NOT_FOUND,
                     "page:" + parentExternalId));
             return null;

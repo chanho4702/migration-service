@@ -2,6 +2,8 @@ package com.platform.migrationservice.migration;
 
 import com.platform.common.error.ConflictException;
 import com.platform.common.error.NotFoundException;
+import com.platform.migrationservice.migration.discovery.DiscoveredBlob;
+import com.platform.migrationservice.migration.discovery.DiscoveredItem;
 import com.platform.migrationservice.migration.dto.MigrationItemEnqueueRequest;
 import com.platform.migrationservice.migration.model.MigrationItem;
 import com.platform.migrationservice.migration.model.MigrationJob;
@@ -9,14 +11,17 @@ import com.platform.migrationservice.migration.model.MigrationJobStatus;
 import com.platform.migrationservice.migration.repository.MigrationItemRepository;
 import com.platform.migrationservice.migration.repository.MigrationJobRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.sql.Array;
+import java.util.List;
+
 /**
- * 원본 등록의 삽입만 담당한다. 별도 트랜잭션인 이유는 두 가지다 — job 행을 잠가 `start`와
- * 경쟁하지 않기 위해서, 그리고 동시 재시도가 unique 제약에 걸렸을 때 그 롤백이 호출자의
- * 멱등 재조회까지 무효로 만들지 않게 하기 위해서다.
+ * 원장 삽입. 발견은 배치 upsert(감사 S-15 — 1,000건을 한 문장으로, 잡 행 잠금 없이), 관리 API의 단건
+ * 등록은 예전처럼 엔티티 저장이다.
  */
 @Component
 @RequiredArgsConstructor
@@ -24,6 +29,7 @@ public class MigrationItemIntake {
 
     private final MigrationJobRepository jobs;
     private final MigrationItemRepository items;
+    private final JdbcTemplate jdbc;
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public MigrationItem insert(long jobId, MigrationItemEnqueueRequest req) {
@@ -37,11 +43,149 @@ public class MigrationItemIntake {
     }
 
     /**
-     * 이미 담긴 항목의 원본 형제 순서만 다시 적는다(M2).
+     * 발견 배치를 한 문장으로 넣는다. 이미 있는 항목은 형제 순서·부모만 갱신한다(본문·버전은 건드리지
+     * 않는다 — 진행 중인 처리 순서에 영향이 없다). 잡이 PENDING이 아니면 아무것도 넣지 않는다.
      *
-     * 재발견은 새 항목만 담는 것이 규칙이라 기존 항목은 손대지 않는데, 순서는 예외다 — 원본에서
-     * 문서를 위아래로 옮겨 놓고 다시 이관하면 그 결과가 반영돼야 한다. 본문·버전은 여전히
-     * 건드리지 않으므로 진행 중인 job의 처리 순서에는 영향이 없다.
+     * <p>호출자의 트랜잭션에서 돈다(커서 갱신과 같은 트랜잭션이어야 재개가 정확하다).
+     *
+     * @return 새로 담긴 수
+     */
+    public int upsertBatch(long jobId, List<DiscoveredItem> batch) {
+        if (batch.isEmpty()) {
+            return 0;
+        }
+        int n = batch.size();
+        String[] external = new String[n];
+        String[] keys = new String[n];
+        String[] versions = new String[n];
+        String[] checksums = new String[n];
+        String[] refs = new String[n];
+        String[] parents = new String[n];
+        Integer[] orders = new Integer[n];
+        for (int i = 0; i < n; i++) {
+            DiscoveredItem item = batch.get(i);
+            // 엔티티 팩토리로 검증(길이·체크섬 형식)과 source_key 계산을 한 곳에서 한다.
+            MigrationItem probe = MigrationItem.pending(jobId, item.externalObjectId(), item.sourceVersion(),
+                    item.sourceChecksum(), item.payloadRef(), item.siblingOrder());
+            external[i] = probe.getExternalObjectId();
+            keys[i] = probe.getSourceKey();
+            versions[i] = probe.getSourceVersion();
+            checksums[i] = probe.getSourceChecksum();
+            refs[i] = probe.getPayloadRef();
+            parents[i] = item.parentExternalId() == null || item.parentExternalId().isBlank()
+                    ? null : truncate(item.parentExternalId(), 512);
+            orders[i] = item.siblingOrder();
+        }
+        Integer inserted = jdbc.execute((java.sql.Connection con) -> {
+            try (var ps = con.prepareStatement("""
+                    WITH ins AS (
+                        INSERT INTO migration_item AS m (job_id, source_key, external_object_id, source_version,
+                                                         source_checksum, payload_ref, parent_external_id,
+                                                         sibling_order, stage, status, lane)
+                        SELECT ?, d.k, d.e, d.v, d.c, d.r, d.p, d.o, 'EXTRACT', 'PENDING', 'META'
+                          FROM unnest(?::text[], ?::text[], ?::text[], ?::text[], ?::text[], ?::text[], ?::int[])
+                               AS d(k, e, v, c, r, p, o)
+                         WHERE EXISTS (SELECT 1 FROM migration_job j WHERE j.id = ? AND j.status = 'PENDING')
+                        ON CONFLICT (job_id, source_key) DO UPDATE
+                           SET sibling_order = COALESCE(EXCLUDED.sibling_order, m.sibling_order),
+                               parent_external_id = COALESCE(EXCLUDED.parent_external_id, m.parent_external_id),
+                               updated_at = now(), lock_version = m.lock_version + 1
+                         WHERE (EXCLUDED.sibling_order IS NOT NULL
+                                AND m.sibling_order IS DISTINCT FROM EXCLUDED.sibling_order)
+                            OR (EXCLUDED.parent_external_id IS NOT NULL
+                                AND m.parent_external_id IS DISTINCT FROM EXCLUDED.parent_external_id)
+                        RETURNING (m.lock_version = 0) AS inserted)
+                    SELECT count(*) FILTER (WHERE inserted) FROM ins
+                    """)) {
+                ps.setLong(1, jobId);
+                ps.setArray(2, array(con, "text", keys));
+                ps.setArray(3, array(con, "text", external));
+                ps.setArray(4, array(con, "text", versions));
+                ps.setArray(5, array(con, "text", checksums));
+                ps.setArray(6, array(con, "text", refs));
+                ps.setArray(7, array(con, "text", parents));
+                ps.setArray(8, array(con, "int", orders));
+                ps.setLong(9, jobId);
+                try (var rs = ps.executeQuery()) {
+                    rs.next();
+                    return rs.getInt(1);
+                }
+            }
+        });
+        return inserted == null ? 0 : inserted;
+    }
+
+    /**
+     * 첨부 배치(W2 원장). 소속 문서 항목을 source_key로 찾아 붙인다. 이미 있으면 위치·크기만 갱신한다.
+     *
+     * @return 소속 문서가 없어 건너뛴 수
+     */
+    public int upsertBlobs(long jobId, List<DiscoveredBlob> blobs) {
+        if (blobs.isEmpty()) {
+            return 0;
+        }
+        int n = blobs.size();
+        String[] pageKeys = new String[n];
+        String[] keys = new String[n];
+        String[] locators = new String[n];
+        String[] names = new String[n];
+        String[] types = new String[n];
+        Long[] sizes = new Long[n];
+        String[] shas = new String[n];
+        String[] versions = new String[n];
+        for (int i = 0; i < n; i++) {
+            DiscoveredBlob blob = blobs.get(i);
+            pageKeys[i] = MigrationItem.sourceKeyFor(blob.pageExternalId());
+            keys[i] = MigrationItem.sourceKeyFor(require(blob.blobKey(), "blobKey"));
+            locators[i] = require(blob.locatorJson(), "locatorJson");
+            names[i] = truncate(require(blob.filename(), "filename"), 1024);
+            types[i] = blob.mediaType() == null ? null : truncate(blob.mediaType(), 255);
+            sizes[i] = blob.declaredSize();
+            shas[i] = blob.declaredSha256();
+            versions[i] = blob.sourceVersion() == null ? null : truncate(blob.sourceVersion(), 100);
+        }
+        Integer attached = jdbc.execute((java.sql.Connection con) -> {
+            try (var ps = con.prepareStatement("""
+                    WITH d AS (
+                        SELECT * FROM unnest(?::text[], ?::text[], ?::text[], ?::text[], ?::text[], ?::bigint[],
+                                             ?::text[], ?::text[]) AS d(pk, k, loc, name, mt, sz, sha, ver)),
+                    ins AS (
+                        INSERT INTO migration_blob AS b (job_id, item_id, source_key, source_locator, filename,
+                                                         media_type, declared_size, declared_sha256, source_version,
+                                                         stage, status)
+                        SELECT ?, i.id, d.k, d.loc, d.name, d.mt, d.sz, d.sha, d.ver, 'TRANSFER', 'PENDING'
+                          FROM d JOIN migration_item i ON i.job_id = ? AND i.source_key = d.pk
+                        ON CONFLICT (job_id, source_key) DO UPDATE
+                           SET source_locator = EXCLUDED.source_locator, filename = EXCLUDED.filename,
+                               media_type = EXCLUDED.media_type, declared_size = EXCLUDED.declared_size,
+                               declared_sha256 = EXCLUDED.declared_sha256, source_version = EXCLUDED.source_version,
+                               updated_at = now(), lock_version = b.lock_version + 1
+                         WHERE b.status <> 'COMPLETED'
+                        RETURNING 1)
+                    SELECT count(*) FROM d JOIN migration_item i ON i.job_id = ? AND i.source_key = d.pk
+                    """)) {
+                ps.setArray(1, array(con, "text", pageKeys));
+                ps.setArray(2, array(con, "text", keys));
+                ps.setArray(3, array(con, "text", locators));
+                ps.setArray(4, array(con, "text", names));
+                ps.setArray(5, array(con, "text", types));
+                ps.setArray(6, array(con, "bigint", sizes));
+                ps.setArray(7, array(con, "text", shas));
+                ps.setArray(8, array(con, "text", versions));
+                ps.setLong(9, jobId);
+                ps.setLong(10, jobId);
+                ps.setLong(11, jobId);
+                try (var rs = ps.executeQuery()) {
+                    rs.next();
+                    return rs.getInt(1);
+                }
+            }
+        });
+        return n - (attached == null ? 0 : attached);
+    }
+
+    /**
+     * 이미 담긴 항목의 원본 형제 순서만 다시 적는다(M2).
      */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public boolean updateSiblingOrder(long itemId, Integer siblingOrder) {
@@ -51,5 +195,20 @@ public class MigrationItemIntake {
         }
         items.saveAndFlush(item);
         return true;
+    }
+
+    private static Array array(java.sql.Connection con, String type, Object[] values) throws java.sql.SQLException {
+        return con.createArrayOf(type, values);
+    }
+
+    private static String require(String value, String name) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(name + " is required");
+        }
+        return value;
+    }
+
+    private static String truncate(String value, int max) {
+        return value.length() <= max ? value : value.substring(0, max);
     }
 }

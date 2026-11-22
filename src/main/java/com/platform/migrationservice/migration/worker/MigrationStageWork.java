@@ -26,7 +26,35 @@ public record MigrationStageWork(
         Long targetPageId,
         /** 원본이 정한 형제 순서(M2). null이면 발견 순서를 그대로 쓴다. */
         Integer siblingOrder,
-        int attempt) {
+        int attempt,
+        /** 처음 DEFERRED에 들어간 시각(부모 대기 상한 판정용). 대기한 적 없으면 null. */
+        java.time.Instant deferredSince,
+        /** 점유한 시각(워커 시계). handler가 대기 상한 같은 시간 판정을 할 때 쓴다 — null이면 지금. */
+        java.time.Instant claimedAt) {
+
+    public MigrationStageWork(Long jobId, Long itemId, String claimToken, MigrationProvider provider,
+                              String sourceInstanceId, MigrationJobMode mode, Long targetSpaceId,
+                              Long requestedBy, MigrationStage stage, String externalObjectId,
+                              String sourceVersion, String sourceChecksum, String payloadRef,
+                              Long targetPageId, Integer siblingOrder, int attempt, java.time.Instant deferredSince) {
+        this(jobId, itemId, claimToken, provider, sourceInstanceId, mode, targetSpaceId, requestedBy, stage,
+                externalObjectId, sourceVersion, sourceChecksum, payloadRef, targetPageId, siblingOrder, attempt,
+                deferredSince, null);
+    }
+
+    public java.time.Instant now() {
+        return claimedAt == null ? java.time.Instant.now() : claimedAt;
+    }
+
+    public MigrationStageWork(Long jobId, Long itemId, String claimToken, MigrationProvider provider,
+                              String sourceInstanceId, MigrationJobMode mode, Long targetSpaceId,
+                              Long requestedBy, MigrationStage stage, String externalObjectId,
+                              String sourceVersion, String sourceChecksum, String payloadRef,
+                              Long targetPageId, Integer siblingOrder, int attempt) {
+        this(jobId, itemId, claimToken, provider, sourceInstanceId, mode, targetSpaceId, requestedBy, stage,
+                externalObjectId, sourceVersion, sourceChecksum, payloadRef, targetPageId, siblingOrder, attempt,
+                null, null);
+    }
 
     public boolean dryRun() {
         return mode == MigrationJobMode.DRY_RUN;

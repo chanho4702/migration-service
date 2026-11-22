@@ -1,5 +1,7 @@
 package com.platform.migrationservice.schema;
 
+import com.platform.migrationservice.support.TestLedger;
+import org.springframework.jdbc.core.JdbcTemplate;
 import com.platform.migrationservice.migration.model.MigrationIssue;
 import com.platform.migrationservice.migration.model.MigrationIssueSeverity;
 import com.platform.migrationservice.migration.model.MigrationItem;
@@ -65,17 +67,18 @@ class FlywaySchemaValidationTest extends WikiImportTestSupport {
     static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:16-alpine");
 
     @Autowired MigrationJobRepository jobs;
+    @Autowired JdbcTemplate jdbc;
     @Autowired MigrationItemRepository items;
     @Autowired MigrationIssueRepository issues;
     @Autowired MigrationSourceRepository sources;
     @Autowired MigrationPayloadRepository payloads;
     @Autowired MigrationObjectMappingRepository mappings;
+    @Autowired com.platform.migrationservice.migration.ledger.MigrationLedger ledger;
 
     /** 컨테이너 하나를 클래스 전체가 공유한다 — 앞 테스트가 남긴 행이 다음 단정에 섞이지 않게 비운다. */
     @org.junit.jupiter.api.BeforeEach
     void clean() {
-        mappings.deleteAllInBatch();
-        jobs.deleteAllInBatch();   // item·issue·source·payload는 cascade로 따라간다
+        TestLedger.reset(jdbc);
     }
 
     /**
@@ -153,15 +156,16 @@ class FlywaySchemaValidationTest extends WikiImportTestSupport {
                 job.getId(), "page-77", "v1", CHECKSUM, "imports/notion/job-2/page-77.json"));
         Instant claimedAt = Instant.parse("2026-09-05T09:00:00Z");
 
-        assertThat(items.claim(item.getId(), "worker-a", "token-1",
-                claimedAt.plusSeconds(300), claimedAt, MigrationItemStatus.RUNNING,
-                MigrationItemStatus.PENDING, MigrationItemStatus.RETRY_WAIT)).isEqualTo(1);
+        job.start(claimedAt.minusSeconds(1));
+        jobs.saveAndFlush(job);
+        var claimed = ledger.claimAnyLane(job.getId(), "worker-a", claimedAt.plusSeconds(300), claimedAt)
+                .orElseThrow();
 
         assertThat(items.findById(item.getId()).orElseThrow())
                 .satisfies(running -> {
                     assertThat(running.getStatus()).isEqualTo(MigrationItemStatus.RUNNING);
                     assertThat(running.getClaimedBy()).isEqualTo("worker-a");
-                    assertThat(running.getClaimToken()).isEqualTo("token-1");
+                    assertThat(running.getClaimToken()).isEqualTo(claimed.claimToken());
                     assertThat(running.getLeaseExpiresAt()).isEqualTo(claimedAt.plusSeconds(300));
                 });
 

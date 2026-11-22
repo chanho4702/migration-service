@@ -269,7 +269,9 @@ class OpenApiDocsTest extends WikiImportTestSupport {
     void 본문이_있거나_스스로_선언한_오퍼레이션에만_400이_붙는다() throws Exception {
         Set<String> declaredWithoutBody = Set.of(
                 "POST /api/migration/{jobId}/start",
-                "POST /api/migration/{jobId}/discover");
+                "POST /api/migration/{jobId}/discover",
+                // 루트 밖 경로·디렉터리가 아닌 경로는 400이다(경로 탐색 차단).
+                "GET /api/migration/sources/archives");
 
         List<String> wrong = new ArrayList<>();
         eachOperation(spec(), (where, operation) -> {

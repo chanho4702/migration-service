@@ -9,6 +9,9 @@ public final class WikiImportCodes {
      */
     public static final String UNAVAILABLE = "WIKI_IMPORT_UNAVAILABLE";
 
+    /** 위키 import 벌크헤드 초과(429). 시도 횟수를 소모하지 않는 대기다. */
+    public static final String THROTTLED = "WIKI_IMPORT_THROTTLED";
+
     /**
      * 위키가 요청을 거부했다(4xx). 같은 본문을 다시 보내도 같은 답이 오므로 재시도하지 않는다 —
      * 내부 토큰 불일치(401/403)와 계약 위반(400)이 여기로 온다.

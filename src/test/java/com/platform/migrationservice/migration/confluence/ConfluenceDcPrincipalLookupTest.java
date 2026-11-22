@@ -1,5 +1,7 @@
 package com.platform.migrationservice.migration.confluence;
 
+import com.platform.migrationservice.support.TestLedger;
+import org.springframework.jdbc.core.JdbcTemplate;
 import com.platform.proto.org.v1.LookupMembersRequest;
 import com.platform.proto.org.v1.LookupMembersResponse;
 import com.platform.proto.org.v1.LookupTeamsRequest;
@@ -121,6 +123,7 @@ class ConfluenceDcPrincipalLookupTest extends WikiImportTestSupport {
     }
 
     @Autowired MigrationWorker worker;
+    @Autowired JdbcTemplate jdbc;
     @Autowired MigrationJobService migrations;
     @Autowired ConfluenceDcDiscoveryService discovery;
     @Autowired MigrationJobRepository jobs;
@@ -139,12 +142,7 @@ class ConfluenceDcPrincipalLookupTest extends WikiImportTestSupport {
         dc = new FakeConfluenceDcServer();
         wiki.reset();
         permissions.reset();
-        issues.deleteAllInBatch();
-        payloads.deleteAllInBatch();
-        mappings.deleteAllInBatch();
-        items.deleteAllInBatch();
-        sources.deleteAllInBatch();
-        jobs.deleteAllInBatch();
+        TestLedger.reset(jdbc);
         spaceId = wiki.putSpace("이관 대상");
         permissions.allow(ADMIN, spaceId, SpaceAction.ADMIN);
     }

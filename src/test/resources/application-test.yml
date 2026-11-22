@@ -1,17 +1,24 @@
 spring:
+  # 원장 테스트는 실제 PostgreSQL이다(W0) — 파티션·SKIP LOCKED·부분 인덱스·트리거 집계는 H2로 검증되지 않는다.
+  # Testcontainers JDBC URL: JVM 하나에 컨테이너 하나(TC_DAEMON — 컨텍스트가 바뀌어도 살려 둔다).
+  # 테이블 정리는 각 테스트의 @BeforeEach가 TestLedger.reset으로 한다.
   datasource:
-    url: jdbc:h2:mem:migrationdb;DB_CLOSE_DELAY=-1;MODE=PostgreSQL
-    driver-class-name: org.h2.Driver
-    username: sa
-    password: ""
+    url: jdbc:tc:postgresql:16-alpine:///migrationdb?TC_DAEMON=true
+    driver-class-name: org.testcontainers.jdbc.ContainerDatabaseDriver
+    username: test
+    password: test
+    hikari:
+      # 컨텍스트 캐시마다 풀이 따로 산다 — 작게 둔다(PostgreSQL 기본 max_connections 100).
+      maximum-pool-size: 4
+      minimum-idle: 0
   jpa:
     hibernate:
-      ddl-auto: create-drop
+      ddl-auto: validate
   test:
     database:
-      replace: none   # @DataJpaTest가 이 yml의 H2 URL을 그대로 쓰게 한다
+      replace: none   # @DataJpaTest가 이 yml의 URL을 그대로 쓰게 한다
   flyway:
-    enabled: false
+    enabled: true
   security:
     oauth2:
       resourceserver:
@@ -35,5 +42,8 @@ platform:
       base-uri: http://127.0.0.1:1
       internal-token: test-internal-token
     staging-dir: ${java.io.tmpdir}/migration-service-staging-test
+    source-dir: ${java.io.tmpdir}/migration-service-source-test
+    secret-key: test-migration-secret-key-0123456789abcdef
     worker:
-      enabled: false   # 스케줄러 자동 tick 금지 — worker 테스트가 시각을 직접 넣는다
+      enabled: false   # 풀·정비 루프 금지 — worker 테스트가 시각을 직접 넣는다
+      link-fixup-async: false   # 링크 정리를 마감 커밋 직후 같은 스레드에서 — 테스트가 결과를 바로 본다

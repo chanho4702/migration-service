@@ -42,8 +42,16 @@ public class MigrationPayload {
     @Column(nullable = false, length = 16, updatable = false)
     private MigrationPayloadKind kind;
 
-    @Column(nullable = false, columnDefinition = "text")
+    /** 옛 행(V3 이전)만 본문을 DB에 둔다. 새 행은 {@link #storageRef}의 파일(gzip)이다(S-09). */
+    @Column(columnDefinition = "text")
     private String body;
+
+    /** 페이로드 저장소 안의 상대 경로. job_id는 트리거가 항목에서 채운다(V3). */
+    @Column(name = "storage_ref", length = 1024)
+    private String storageRef;
+
+    @Column(name = "size_bytes", nullable = false)
+    private Long sizeBytes;
 
     @Column(nullable = false, length = 64)
     private String checksum;
@@ -64,13 +72,36 @@ public class MigrationPayload {
         return payload;
     }
 
+    /** 파일 저장소에 둔 산출물의 참조 행. */
+    public static MigrationPayload stored(Long itemId, MigrationPayloadKind kind, String storageRef,
+                                          long sizeBytes, String checksum) {
+        MigrationPayload payload = new MigrationPayload();
+        payload.itemId = requireNonNull(itemId, "itemId");
+        payload.kind = requireNonNull(kind, "kind");
+        payload.replaceStored(storageRef, sizeBytes, checksum);
+        return payload;
+    }
+
     /** 재실행이 같은 자리를 덮어쓴다 — 종류별로 최신 산출물 하나만 남는다. */
     public void replace(String body) {
         if (body == null) {
             throw new IllegalArgumentException("body is required");
         }
         this.body = body;
+        this.storageRef = null;
+        this.sizeBytes = (long) body.getBytes(StandardCharsets.UTF_8).length;
         this.checksum = sha256(body);
+        this.createdAt = Instant.now();
+    }
+
+    public void replaceStored(String storageRef, long sizeBytes, String checksum) {
+        if (storageRef == null || storageRef.isBlank()) {
+            throw new IllegalArgumentException("storageRef is required");
+        }
+        this.body = null;
+        this.storageRef = storageRef;
+        this.sizeBytes = sizeBytes;
+        this.checksum = requireNonNull(checksum, "checksum");
         this.createdAt = Instant.now();
     }
 

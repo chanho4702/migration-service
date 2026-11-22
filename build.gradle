@@ -72,14 +72,23 @@ dependencies {
     testImplementation 'org.springframework.boot:spring-boot-testcontainers'
     testImplementation 'org.testcontainers:postgresql'
     testImplementation 'org.testcontainers:junit-jupiter'
-    testRuntimeOnly 'com.h2database:h2'
+    testImplementation 'org.testcontainers:jdbc'
 }
 // /actuator/info의 build.version — 대시보드가 배포된 버전을 읽는다
 springBoot { buildInfo() }
 
 tasks.named('test') {
-    useJUnitPlatform()
+    // 대용량(@Tag("scale")) 테스트는 기본 실행에서 뺀다 — 야간·수동: ./gradlew scaleTest
+    useJUnitPlatform { excludeTags 'scale' }
     // 골든 파일 재생성 스위치를 테스트 JVM까지 넘긴다: ./gradlew test -Dgolden.write=true
     systemProperty 'golden.write', System.getProperty('golden.write', 'false')
+}
+tasks.register('scaleTest', Test) {
+    description = '대용량(@Tag("scale")) 테스트 — 100만 행 원장, 생성형 대형 픽스처'
+    group = 'verification'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform { includeTags 'scale' }
+    maxHeapSize = '1g'
 }
 tasks.named('bootJar') { archiveFileName = 'app.jar' }

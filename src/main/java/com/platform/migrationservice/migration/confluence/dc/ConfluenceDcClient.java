@@ -2,6 +2,8 @@ package com.platform.migrationservice.migration.confluence.dc;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.platform.migrationservice.migration.ratelimit.RetryAfter;
+import com.platform.migrationservice.migration.ratelimit.SourceRateLimiter;
 import com.platform.migrationservice.migration.worker.MigrationStageException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -31,14 +33,31 @@ public class ConfluenceDcClient {
     private final ObjectMapper objectMapper;
     private final ConfluenceDcProperties properties;
     private final HttpClient http;
+    /** 원본별 공유 속도 제한(C-5). null이면 제한 없이 보낸다(단위 테스트). */
+    private final SourceRateLimiter limiter;
+    private final double defaultBudget;
 
     public ConfluenceDcClient(ObjectMapper objectMapper, ConfluenceDcProperties properties) {
+        this(objectMapper, properties, null, 0);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public ConfluenceDcClient(ObjectMapper objectMapper, ConfluenceDcProperties properties, SourceRateLimiter limiter,
+                              @org.springframework.beans.factory.annotation.Value(
+                                      "${platform.migration.dc.rate-limit:20}") double defaultBudget) {
         this.objectMapper = objectMapper;
         this.properties = properties;
+        this.limiter = limiter;
+        this.defaultBudget = defaultBudget;
         this.http = HttpClient.newBuilder()
                 .connectTimeout(properties.connectTimeout())
                 .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
+    }
+
+    /** 속도 제한 상태의 키 — 원본 사이트 하나가 예산 하나다. */
+    public static String sourceRef(ConfluenceDcCredentials credentials) {
+        return "dc:" + credentials.baseUrl();
     }
 
     /** 연결 확인 — 스페이스 이름·홈페이지 id와, 사이트가 알려주면 페이지 총계까지. */
@@ -187,16 +206,7 @@ public class ConfluenceDcClient {
                 .header("Authorization", "Bearer " + credentials.token())
                 .GET()
                 .build();
-        HttpResponse<byte[]> response;
-        try {
-            response = http.send(request, HttpResponse.BodyHandlers.ofByteArray());
-        } catch (IOException exception) {
-            throw MigrationStageException.retryable(ConfluenceDcCodes.UNAVAILABLE);
-        } catch (InterruptedException exception) {
-            Thread.currentThread().interrupt();
-            throw MigrationStageException.retryable(ConfluenceDcCodes.UNAVAILABLE);
-        }
-        raiseForStatus(response.statusCode());
+        HttpResponse<byte[]> response = send(credentials, request, HttpResponse.BodyHandlers.ofByteArray());
         byte[] body = response.body();
         if (body.length > properties.maxAttachmentBytes()) {
             // 목록이 알려준 크기가 거짓이었다. 받아 놓고 버리지만, 저장소에는 넣지 않는다.
@@ -230,18 +240,8 @@ public class ConfluenceDcClient {
                 .header("Accept", "application/json")
                 .GET()
                 .build();
-        HttpResponse<String> response;
-        try {
-            response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        } catch (IOException exception) {
-            // 예외 메시지에 URI가 붙을 수 있어 cause를 붙이지 않는다 — 토큰은 헤더라 안 새지만
-            // 원본 주소도 굳이 손실 보고서에 남길 값이 아니다.
-            throw MigrationStageException.retryable(ConfluenceDcCodes.UNAVAILABLE);
-        } catch (InterruptedException exception) {
-            Thread.currentThread().interrupt();
-            throw MigrationStageException.retryable(ConfluenceDcCodes.UNAVAILABLE);
-        }
-        raiseForStatus(response.statusCode());
+        HttpResponse<String> response = send(credentials, request,
+                HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         try {
             JsonNode body = objectMapper.readTree(response.body());
             if (body == null || !body.isObject()) {
@@ -251,6 +251,47 @@ public class ConfluenceDcClient {
         } catch (IOException exception) {
             throw MigrationStageException.permanent(ConfluenceDcCodes.INVALID_RESPONSE);
         }
+    }
+
+    /**
+     * 보내기 전 원본 예산을 받고, 429·503이면 모든 노드에 일시정지를 알린 뒤 THROTTLED로 던진다(시도 횟수
+     * 소모 없음, S-31). 연결 실패는 원본이 잠깐 내려간 것으로 보고 같은 방식으로 원본 전체를 쉬게 한다 —
+     * 원본 점검 동안 항목마다 시도를 소모해 대량 데드레터가 나는 것을 막는다.
+     */
+    private <T> HttpResponse<T> send(ConfluenceDcCredentials credentials, HttpRequest request,
+                                     HttpResponse.BodyHandler<T> handler) {
+        String ref = sourceRef(credentials);
+        if (limiter != null) {
+            limiter.acquire(ref, defaultBudget, ConfluenceDcCodes.THROTTLED);
+        }
+        long started = System.nanoTime();
+        HttpResponse<T> response;
+        try {
+            response = http.send(request, handler);
+        } catch (IOException exception) {
+            // 예외 메시지에 URI가 붙을 수 있어 cause를 붙이지 않는다 — 토큰은 헤더라 안 새지만
+            // 원본 주소도 굳이 손실 보고서에 남길 값이 아니다.
+            if (limiter != null) {
+                java.time.Duration wait = limiter.onThrottled(ref, defaultBudget, null, 0);
+                throw MigrationStageException.throttled(ConfluenceDcCodes.UNAVAILABLE, wait);
+            }
+            throw MigrationStageException.retryable(ConfluenceDcCodes.UNAVAILABLE);
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw MigrationStageException.retryable(ConfluenceDcCodes.UNAVAILABLE);
+        }
+        int status = response.statusCode();
+        if ((status == 429 || status == 503) && limiter != null) {
+            java.time.Duration retryAfter = RetryAfter.parse(response.headers().firstValue("Retry-After"),
+                    java.time.Instant.now());
+            java.time.Duration wait = limiter.onThrottled(ref, defaultBudget, retryAfter, status);
+            throw MigrationStageException.throttled(ConfluenceDcCodes.THROTTLED, wait);
+        }
+        raiseForStatus(status);
+        if (limiter != null) {
+            limiter.onSuccess(ref, defaultBudget, java.time.Duration.ofNanos(System.nanoTime() - started));
+        }
+        return response;
     }
 
     /** 상태 코드 → 재시도 정책. JSON과 첨부 다운로드가 같은 규칙을 쓴다. */

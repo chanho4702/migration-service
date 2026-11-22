@@ -1,5 +1,7 @@
 package com.platform.migrationservice.migration.confluence;
 
+import com.platform.migrationservice.support.TestLedger;
+import org.springframework.jdbc.core.JdbcTemplate;
 import com.platform.migrationservice.migration.MigrationJobService;
 import com.platform.migrationservice.migration.confluence.dc.ConfluenceDcDiscoveryService;
 import com.platform.migrationservice.migration.confluence.restriction.FakeMigrationPrincipalResolver;
@@ -60,6 +62,7 @@ class ConfluenceDcPipelineTest extends WikiImportTestSupport {
     private static final Instant NOW = Instant.parse("2026-09-05T09:00:00Z");
 
     @Autowired MigrationWorker worker;
+    @Autowired JdbcTemplate jdbc;
     @Autowired MigrationJobService migrations;
     @Autowired ConfluenceDcDiscoveryService discovery;
     @Autowired MigrationJobRepository jobs;
@@ -80,12 +83,7 @@ class ConfluenceDcPipelineTest extends WikiImportTestSupport {
         wiki.reset();
         permissions.reset();
         principals.reset();
-        issues.deleteAllInBatch();
-        payloads.deleteAllInBatch();
-        mappings.deleteAllInBatch();
-        items.deleteAllInBatch();
-        sources.deleteAllInBatch();
-        jobs.deleteAllInBatch();
+        TestLedger.reset(jdbc);
         spaceId = wiki.putSpace("이관 대상");
         permissions.allow(ADMIN, spaceId, SpaceAction.ADMIN);
     }
@@ -105,7 +103,7 @@ class ConfluenceDcPipelineTest extends WikiImportTestSupport {
         assertThat(discovered.skipped()).isZero();
         // 조상 깊이 오름차순으로 담아야 RESOLVE에서 부모의 대상 id를 찾을 수 있다.
         assertThat(items.findFiltered(job.getId(), null, null,
-                        org.springframework.data.domain.PageRequest.of(0, 50)).getContent())
+                        org.springframework.data.domain.PageRequest.of(0, 50)))
                 .extracting(MigrationItem::getExternalObjectId)
                 .containsExactly("10001", "10002", "10003");
 

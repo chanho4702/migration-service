@@ -1,5 +1,7 @@
 package com.platform.migrationservice.migration.confluence;
 
+import com.platform.migrationservice.support.TestLedger;
+import org.springframework.jdbc.core.JdbcTemplate;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.migrationservice.migration.MigrationPayloadStore;
 import com.platform.migrationservice.migration.confluence.handler.ConfluenceDcExtractHandler;
@@ -56,6 +58,7 @@ class ConfluenceDcStageHandlerTest extends WikiImportTestSupport {
     private static final String CHECKSUM = "a".repeat(64);
 
     @Autowired ConfluenceDcExtractHandler extract;
+    @Autowired JdbcTemplate jdbc;
     @Autowired ConfluenceDcNormalizeHandler normalize;
     @Autowired ConfluenceDcMediaCopyHandler mediaCopy;
     @Autowired ConfluenceDcResolveHandler resolve;
@@ -77,12 +80,7 @@ class ConfluenceDcStageHandlerTest extends WikiImportTestSupport {
     void setUp() throws Exception {
         dc = new FakeConfluenceDcServer();
         wiki.reset();
-        issues.deleteAllInBatch();
-        payloadRows.deleteAllInBatch();
-        mappings.deleteAllInBatch();
-        items.deleteAllInBatch();
-        sources.deleteAllInBatch();
-        jobs.deleteAllInBatch();
+        TestLedger.reset(jdbc);
         spaceId = wiki.putSpace("핸들러");
         job = jobs.save(MigrationJob.create(MigrationProvider.CONFLUENCE_DC, "127.0.0.1",
                 spaceId, ADMIN, MigrationJobMode.IMPORT));

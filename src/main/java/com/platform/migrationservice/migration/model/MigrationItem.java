@@ -20,12 +20,23 @@ import java.time.Instant;
 
 @Entity
 @Table(name = "migration_item", uniqueConstraints = {
-        @UniqueConstraint(name = "uk_migration_item_source", columnNames = {"job_id", "source_key"}),
-        @UniqueConstraint(name = "uk_migration_item_job_id", columnNames = {"job_id", "id"})
+        @UniqueConstraint(name = "uk_migration_item_source", columnNames = {"job_id", "source_key"})
 })
 @Getter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 public class MigrationItem {
+
+    /**
+     * "바로 집어도 된다"를 뜻하는 ready_at. 처음 담긴 항목과 단계를 넘긴 항목이 이 값이라 claim은
+     * id 순서(깊이 우선)로 흐르고, 재시도·대기 항목만 미래 시각을 가진다.
+     */
+    public static final Instant READY_NOW = Instant.EPOCH;
+
+    /*
+     * 원장은 job_id LIST 파티션이고 PK는 (job_id, id)다(V3). JPA는 id만 식별자로 쓴다 — 시퀀스가
+     * 전역이라 id만으로도 유일하고, id 단건 조회는 idx_migration_item_id가 받는다. 핫 패스(claim·결과
+     * 반영·하트비트)는 MigrationLedger가 job_id를 포함한 네이티브 SQL로 처리한다.
+     */
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -57,11 +68,21 @@ public class MigrationItem {
     @Column(nullable = false, length = 16)
     private MigrationItemStatus status;
 
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 8)
+    private MigrationLane lane;
+
     @Column(name = "retry_count", nullable = false)
     private Integer retryCount;
 
-    @Column(name = "next_attempt_at")
-    private Instant nextAttemptAt;
+    @Column(name = "ready_at", nullable = false)
+    private Instant readyAt;
+
+    @Column(name = "deferred_since")
+    private Instant deferredSince;
+
+    @Column(name = "skip_reason", length = 512)
+    private String skipReason;
 
     @Column(name = "target_page_id")
     private Long targetPageId;
@@ -72,6 +93,9 @@ public class MigrationItem {
      */
     @Column(name = "sibling_order")
     private Integer siblingOrder;
+
+    @Column(name = "parent_external_id", length = 512)
+    private String parentExternalId;
 
     @Column(name = "last_error_code", length = 128)
     private String lastErrorCode;
@@ -115,8 +139,10 @@ public class MigrationItem {
         item.sourceChecksum = MigrationSourceKey.requireChecksum(sourceChecksum);
         item.payloadRef = MigrationSourceKey.requireText(payloadRef, "payloadRef", 1024);
         item.stage = MigrationStage.EXTRACT;
+        item.lane = MigrationLane.of(item.stage);
         item.status = MigrationItemStatus.PENDING;
         item.retryCount = 0;
+        item.readyAt = READY_NOW;
         item.siblingOrder = siblingOrder;
         return item;
     }
@@ -131,6 +157,15 @@ public class MigrationItem {
         }
         this.siblingOrder = siblingOrder;
         return true;
+    }
+
+    /**
+     * 재시도·대기 중이면 다시 집힐 시각, 아니면 null. (예전 next_attempt_at의 의미 — ready_at은 늘 값이
+     * 있지만 "기다리는 중"일 때만 의미가 있다.)
+     */
+    public Instant getNextAttemptAt() {
+        return status == MigrationItemStatus.RETRY_WAIT || status == MigrationItemStatus.DEFERRED
+                ? readyAt : null;
     }
 
     public static String sourceKeyFor(String externalObjectId) {
@@ -150,7 +185,7 @@ public class MigrationItem {
             return false;
         }
         this.lastErrorCode = MigrationSourceKey.requireText(errorCode, "errorCode", 128);
-        this.nextAttemptAt = MigrationSourceKey.require(nextAttemptAt, "nextAttemptAt");
+        this.readyAt = MigrationSourceKey.require(nextAttemptAt, "nextAttemptAt");
         this.retryCount += 1;
         status = MigrationItemStatus.RETRY_WAIT;
         releaseLease();
@@ -164,14 +199,17 @@ public class MigrationItem {
             throw new IllegalStateException("Migration stage must advance exactly once");
         }
         stage = next;
+        lane = MigrationLane.of(next);
         status = next == MigrationStage.DONE ? MigrationItemStatus.COMPLETED : MigrationItemStatus.PENDING;
+        readyAt = READY_NOW;
+        deferredSince = null;
         releaseLease();
     }
 
     public void scheduleRetry(String errorCode, Instant nextAttemptAt) {
         requireRunning();
         this.lastErrorCode = MigrationSourceKey.requireText(errorCode, "errorCode", 128);
-        this.nextAttemptAt = MigrationSourceKey.require(nextAttemptAt, "nextAttemptAt");
+        this.readyAt = MigrationSourceKey.require(nextAttemptAt, "nextAttemptAt");
         retryCount += 1;
         status = MigrationItemStatus.RETRY_WAIT;
         releaseLease();
@@ -181,7 +219,6 @@ public class MigrationItem {
         requireRunning();
         lastErrorCode = MigrationSourceKey.requireText(errorCode, "errorCode", 128);
         deadLetteredAt = MigrationSourceKey.require(now, "now");
-        nextAttemptAt = null;
         status = MigrationItemStatus.DEAD_LETTER;
         releaseLease();
     }

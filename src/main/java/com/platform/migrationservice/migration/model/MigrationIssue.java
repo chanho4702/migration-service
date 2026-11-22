@@ -23,7 +23,7 @@ import java.time.Instant;
  */
 @Entity
 @Table(name = "migration_issue", uniqueConstraints =
-        @UniqueConstraint(name = "uk_migration_issue_key", columnNames = {"item_id", "issue_key"}))
+        @UniqueConstraint(name = "uk_migration_issue_key", columnNames = {"job_id", "item_id", "issue_key"}))
 @Getter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 public class MigrationIssue {

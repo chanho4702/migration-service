@@ -1,10 +1,12 @@
 package com.platform.migrationservice.migration.worker;
 
+import com.platform.migrationservice.migration.ledger.LeaseHeartbeat;
 import com.platform.migrationservice.migration.model.MigrationJob;
 import com.platform.migrationservice.migration.model.MigrationJobStatus;
 import com.platform.migrationservice.migration.repository.MigrationJobRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.slf4j.MDC;
 import org.springframework.stereotype.Component;
 
 import java.time.Instant;
@@ -16,8 +18,8 @@ import java.util.function.Supplier;
  * 점유 → stage 실행 → 결과 기록을 잇는 실행기. 이 클래스에는 트랜잭션이 없다 — stage handler가
  * 외부 API를 호출하는 동안 트랜잭션을 열어두면 커넥션 풀과 lease가 함께 말라붙는다.
  *
- * 시각은 tick 시작값을 재사용하지 않고 {@link Supplier}로 매번 새로 읽는다. handler 하나가 오래
- * 걸리면 그 뒤의 점유는 이미 만료된 lease를 받게 되고, 다른 노드가 즉시 회수해 같은 일을 두 번 한다.
+ * <p>운영 풀({@link MigrationWorkerPools})은 {@link #process}를, 테스트·수동 drain은 {@link #processOne}을 쓴다.
+ * 처리 중에는 {@link LeaseHeartbeat}가 lease를 연장한다.
  */
 @Component
 @RequiredArgsConstructor
@@ -27,12 +29,16 @@ public class MigrationWorker {
     /** stage handler가 던진 예상 밖 예외에 붙이는 코드. 재시도 대상으로 본다. */
     public static final String UNEXPECTED_FAILURE = "STAGE_UNEXPECTED_FAILURE";
 
+    /** 하트비트가 점유를 잃었다고 알려 와 작업을 멈췄다. 결과는 펜싱이 어차피 버린다. */
+    public static final String LEASE_LOST = "WORKER_LEASE_LOST";
+
     private final MigrationWorkerService worker;
     private final MigrationStageHandlerRegistry handlers;
     private final MigrationJobRepository jobs;
     private final MigrationWorkerProperties properties;
+    private final LeaseHeartbeat heartbeat;
 
-    /** RUNNING job을 오래된 순서로 훑어 한 tick 분량을 처리한다. 처리한 item 수를 돌려준다. */
+    /** RUNNING job을 훑어 한 tick 분량을 처리한다(동기). 처리한 item 수를 돌려준다. */
     public int runOnce(Supplier<Instant> clock) {
         worker.reclaimExpiredLeases(clock.get());
         List<MigrationJob> running = jobs.findByStatusOrderByCreatedAtAscIdAsc(MigrationJobStatus.RUNNING);
@@ -43,7 +49,7 @@ public class MigrationWorker {
         return processed;
     }
 
-    /** 한 job에서 최대 maxItems개를 처리한다. 더 집을 item이 없으면 조기 종료한다. */
+    /** 한 job에서 최대 maxItems개를 처리한다. 끝에 마감 판정을 한다. */
     public int drain(long jobId, int maxItems, Supplier<Instant> clock) {
         int processed = 0;
         while (processed < maxItems) {
@@ -52,10 +58,7 @@ public class MigrationWorker {
             }
             processed++;
         }
-        if (processed == 0) {
-            // 남은 item이 없어 한 건도 집지 못한 job은 여기서 마감된다(item이 0개인 job 포함).
-            worker.finalizeJobIfDrained(jobId, clock.get());
-        }
+        worker.finalizeJobIfDrained(jobId, clock.get());
         return processed;
     }
 
@@ -65,20 +68,42 @@ public class MigrationWorker {
         if (claimed.isEmpty()) {
             return false;
         }
-        MigrationStageWork work = claimed.get();
-        try {
-            MigrationStageHandler handler = handlers.require(work.provider(), work.stage());
-            MigrationStageOutcome outcome = handler.handle(work);
-            worker.recordSuccess(work.itemId(), work.claimToken(), outcome, clock.get());
-        } catch (MigrationStageException e) {
-            log.warn("migration stage 실패: job={}, item={}, stage={}, code={}, retryable={}",
-                    work.jobId(), work.itemId(), work.stage(), e.getCode(), e.isRetryable());
-            worker.recordFailure(work.itemId(), work.claimToken(), e.getCode(), e.isRetryable(), clock.get());
-        } catch (RuntimeException e) {
-            log.error("migration stage 예외: job={}, item={}, stage={}",
-                    work.jobId(), work.itemId(), work.stage(), e);
-            worker.recordFailure(work.itemId(), work.claimToken(), UNEXPECTED_FAILURE, true, clock.get());
-        }
+        process(claimed.get(), clock);
         return true;
+    }
+
+    /** 점유한 작업 하나를 실행하고 결과를 기록한다. */
+    public void process(MigrationStageWork work, Supplier<Instant> clock) {
+        MDC.put("migrationJob", String.valueOf(work.jobId()));
+        MDC.put("migrationItem", String.valueOf(work.itemId()));
+        try (LeaseHeartbeat.Lease lease = heartbeat.hold("migration_item", work.jobId(), work.itemId(),
+                work.claimToken())) {
+            try {
+                MigrationStageHandler handler = handlers.require(work.provider(), work.stage());
+                MigrationStageOutcome outcome = handler.handle(work);
+                if (lease.isLost()) {
+                    log.warn("lease를 잃은 작업의 결과를 버린다: job={}, item={}", work.jobId(), work.itemId());
+                    return;
+                }
+                worker.recordSuccess(work, outcome, clock.get());
+            } catch (MigrationStageException e) {
+                log.warn("migration stage 실패: job={}, item={}, stage={}, code={}, kind={}",
+                        work.jobId(), work.itemId(), work.stage(), e.getCode(), e.getKind());
+                if (!lease.isLost()) {
+                    worker.recordFailure(work, e, clock.get());
+                }
+            } catch (RuntimeException e) {
+                if (lease.isLost()) {
+                    log.warn("lease를 잃어 멈춘 작업: job={}, item={}", work.jobId(), work.itemId());
+                    return;
+                }
+                log.error("migration stage 예외: job={}, item={}, stage={}",
+                        work.jobId(), work.itemId(), work.stage(), e);
+                worker.recordFailure(work, MigrationStageException.retryable(UNEXPECTED_FAILURE), clock.get());
+            }
+        } finally {
+            MDC.remove("migrationJob");
+            MDC.remove("migrationItem");
+        }
     }
 }

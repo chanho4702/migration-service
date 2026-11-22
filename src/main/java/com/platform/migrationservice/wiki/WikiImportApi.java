@@ -64,6 +64,28 @@ public interface WikiImportApi {
     /** 대상 스페이스 존재·이름. 없으면 빈 값. */
     Optional<SpaceRef> getSpace(long actorId, long spaceId);
 
+    /**
+     * 위키 첨부 저장소 정보(프리플라이트, W0·W2). 위키가 아직 이 엔드포인트를 모르면(404) 빈 값 —
+     * 프리플라이트는 "확인 불가" 경고로 넘어간다.
+     */
+    default Optional<StorageInfo> storageInfo(long actorId) {
+        return Optional.empty();
+    }
+
+    /**
+     * E-2.1 {@code GET /storage-info}의 엔진이 쓰는 부분.
+     *
+     * @param writeBackend       LOCAL | S3
+     * @param emulator           s3mock 같은 테스트 에뮬레이터인가(D-14 — 대용량 잡 경고)
+     * @param defaultUploadMode  presigned | proxy (W2)
+     * @param maxAttachmentBytes 이관 경로 첨부 상한(WIKI_IMPORT_MAX_ATTACHMENT_BYTES)
+     * @param revisionKeepCount  위키 리비전 보관 개수 — history-versions는 이 값 이하여야 한다(S-51)
+     * @param usableBytes        LOCAL 저장소 여유 바이트(S3면 null)
+     */
+    record StorageInfo(String writeBackend, boolean emulator, String defaultUploadMode, Long maxAttachmentBytes,
+                       Integer revisionKeepCount, Long usableBytes) {
+    }
+
     // -- 계약 본문 ---------------------------------------------------
 
     /**

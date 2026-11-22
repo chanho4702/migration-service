@@ -1,5 +1,7 @@
 package com.platform.migrationservice.migration;
 
+import com.platform.migrationservice.support.TestLedger;
+import org.springframework.jdbc.core.JdbcTemplate;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.migrationservice.migration.model.MigrationItem;
 import com.platform.migrationservice.migration.model.MigrationItemStatus;
@@ -44,6 +46,8 @@ class MigrationControllerTest extends WikiImportTestSupport {
     private static final String CHECKSUM = "c".repeat(64);
 
     @Autowired WebApplicationContext context;
+    @Autowired JdbcTemplate jdbc;
+    @Autowired com.platform.migrationservice.migration.ledger.MigrationLedger ledger;
     MockMvc mvc;
     @Autowired ObjectMapper json;
     @Autowired FakePermissionClient permissions;
@@ -60,12 +64,7 @@ class MigrationControllerTest extends WikiImportTestSupport {
     void setUp() {
         mvc = MockMvcBuilders.webAppContextSetup(context).apply(springSecurity()).build();
         permissions.reset();
-        issues.deleteAllInBatch();
-        payloads.deleteAllInBatch();
-        sources.deleteAllInBatch();
-        mappings.deleteAllInBatch();
-        items.deleteAllInBatch();
-        jobs.deleteAllInBatch();
+        TestLedger.reset(jdbc);
         wiki.reset();
         spaceId = wiki.putSpace("Migration");
         permissions.allow(ADMIN, spaceId, SpaceAction.ADMIN);
@@ -123,9 +122,8 @@ class MigrationControllerTest extends WikiImportTestSupport {
                 "imports/page-9.json"));
         job.start(java.time.Instant.parse("2026-08-18T09:00:00Z"));
         jobs.saveAndFlush(job);
-        items.claim(dead.getId(), "worker-a", "token-1", java.time.Instant.parse("2026-08-18T09:05:00Z"),
-                java.time.Instant.parse("2026-08-18T09:00:01Z"), MigrationItemStatus.RUNNING,
-                MigrationItemStatus.PENDING, MigrationItemStatus.RETRY_WAIT);
+        ledger.claimAnyLane(job.getId(), "worker-a", java.time.Instant.parse("2026-08-18T09:05:00Z"),
+                java.time.Instant.parse("2026-08-18T09:00:01Z")).orElseThrow();
         MigrationItem running = items.findById(dead.getId()).orElseThrow();
         running.deadLetter("NOTION_FORBIDDEN", java.time.Instant.parse("2026-08-18T09:00:02Z"));
         items.saveAndFlush(running);
