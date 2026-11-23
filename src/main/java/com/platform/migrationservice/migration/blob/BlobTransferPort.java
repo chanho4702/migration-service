@@ -125,6 +125,18 @@ public class BlobTransferPort {
         return delay.compareTo(max) > 0 ? max : delay;
     }
 
+
+    /** 이 원장 행의 locator를 열 전략이 있는가(아카이브처럼 스풀 없이 지문만 남는 원본을 RESOLVE가 다시 열 때). */
+    public boolean supportsRow(BlobLedger.BlobRow row) {
+        try {
+            JsonNode locator = json.readTree(row.locatorJson());
+            String kind = locator.path("kind").asText(locator.path("provider").asText(""));
+            return supports(kind);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     /** 이 locator를 열 전략이 있는가(발견기가 등록 전에 물어볼 수 있다). */
     public boolean supports(String kind) {
         return kind != null && openers.containsKey(kind.toUpperCase(Locale.ROOT));

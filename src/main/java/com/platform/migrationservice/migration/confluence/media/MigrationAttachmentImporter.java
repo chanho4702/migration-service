@@ -74,7 +74,10 @@ public class MigrationAttachmentImporter {
             Path spool = transfer.spoolPath(work.jobId(), entry.blobId());
             BlobLedger.BlobRow row = blobs.find(work.jobId(), entry.blobId()).orElse(null);
             boolean done = row != null && row.completed();
-            if (!done && !Files.exists(spool)) {
+            // 반복 읽기 원본(아카이브 STORED 엔트리 등)은 스테이징이 스풀을 만들지 않고 지문만 남긴다 — 그때는 아래 통합
+            // 포트가 locator로 원본을 다시 열어 올린다(X-8b). 스풀이 필요한 원본인데 사라진 경우만 건너뛴다.
+            boolean reopenable = row != null && row.staged() && port.supportsRow(row);
+            if (!done && !Files.exists(spool) && !reopenable) {
                 // MEDIA_COPY와 이 단계 사이에 스풀이 사라졌다(볼륨 초기화). 파일 하나 때문에 문서를 데드레터로
                 // 보내지 않고 보고서에 남긴다 — 다시 이관하면 MEDIA_COPY가 원본에서 새로 받는다.
                 log.warn("스풀 파일이 없다 — 첨부를 건너뛴다: page={} file={}", pageId, entry.filename());

@@ -38,7 +38,7 @@ import java.util.List;
  *   <li>SNAPSHOT: 스냅샷 v1(DC와 같은 모양) — NORMALIZE·RESOLVE가 그대로 받는다</li>
  *   <li>COMMENTS·HISTORY: 조립기가 DC REST 모양으로 낸 목록을 DC 추출기의 변환부({@code extractFrom})에 넘긴다 —
  *       인라인 강등·답글 평탄화·이력 크기 상한이 DC와 같다</li>
- *   <li>첨부: blob 원장에 위치만 등록한다(바이트는 W2). 잡 옵션 {@code attachmentVersions=ALL}이면 이전 버전도</li>
+ *   <li>첨부: blob 원장에 현재본 위치를 등록한다 — 바이트는 MEDIA_COPY(통합 포트 stage)·RESOLVE(upload)가 옮긴다</li>
  * </ul>
  */
 @Component
@@ -75,14 +75,18 @@ public class ConfluenceArchiveExtractHandler implements MigrationStageHandler {
 
         ArchivePageBundle bundle;
         try {
-            bundle = reader.assemble(work.externalObjectId(), Math.max(0, options.historyVersions()),
-                    "ALL".equalsIgnoreCase(options.attachmentVersions()));
+            // 첨부는 현재본만 — 위키 import에 첨부 이전 버전을 쌓는 계약이 없다(ALL이면 알리기만 한다).
+            bundle = reader.assemble(work.externalObjectId(), Math.max(0, options.historyVersions()), false);
         } catch (ArchiveException e) {
             throw e.toStageException();
         }
         payloads.write(work.itemId(), MigrationPayloadKind.SNAPSHOT, bundle.snapshot().toString());
 
         List<MigrationStageIssue> issues = new ArrayList<>();
+        if ("ALL".equalsIgnoreCase(options.attachmentVersions()) && !bundle.attachments().isEmpty()) {
+            issues.add(MigrationStageIssue.info(ConfluenceArchiveIssues.ATTACHMENT_HISTORY_UNSUPPORTED,
+                    "page:" + work.externalObjectId()));
+        }
         for (ArchiveIssue issue : bundle.issues()) {
             issues.add(issue.toStageIssue());
         }

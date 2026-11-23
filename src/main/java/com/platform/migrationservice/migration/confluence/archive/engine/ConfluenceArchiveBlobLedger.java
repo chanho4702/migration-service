@@ -4,13 +4,13 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.platform.migrationservice.migration.MigrationItemIntake;
+import com.platform.migrationservice.migration.blob.BlobLedger;
 import com.platform.migrationservice.migration.confluence.ConfluenceMediaReference;
 import com.platform.migrationservice.migration.confluence.archive.snapshot.ArchiveAttachmentRef;
 import com.platform.migrationservice.migration.discovery.DiscoveredBlob;
 import com.platform.migrationservice.migration.normalization.DocumentIrAssetRole;
 import com.platform.migrationservice.migration.normalization.ResolvedMigrationAsset;
 import lombok.RequiredArgsConstructor;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
@@ -22,39 +22,29 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * 아카이브 첨부의 blob 원장 창구(X-8). EXTRACT가 **위치만** 등록하고, 바이트 전송은 W2 {@code BlobTransfer}가 한다.
+ * 아카이브 첨부의 blob 원장 창구(X-8). EXTRACT가 위치를 등록하고, MEDIA_COPY가 {@code BlobTransferPort.stage},
+ * RESOLVE(DC handler 위임 → {@code MigrationAttachmentImporter})가 업로드한다. 조회·상태는 엔진 {@link BlobLedger}.
  *
- * <p>locator(JSON, 만료 없음):
- * {@code {"kind":"confluence-archive","pageId","attachmentId","originalAttachmentId","version","fileName","fileSize","mediaType","current"}}
- * — {@link #refOf(String)}로 {@link ArchiveAttachmentRef}를 되살려 {@code sessions.reader(job, source).locate(ref)} →
- * {@code openAttachment(...)}로 바이트 스트림을 연다(크기·CRC는 스트림 끝에서 검증된다).</p>
+ * <p>locator(JSON, 만료 없음, X-8b): {@code {"kind":"CONFLUENCE_ARCHIVE","pageId","attachmentId","originalAttachmentId",
+ * "version","fileName","fileSize","mediaType","current"}} — {@link ConfluenceArchiveBlobSourceOpener}가 연다.</p>
  */
 @Component
 @RequiredArgsConstructor
 public class ConfluenceArchiveBlobLedger {
 
-    public static final String KIND = "confluence-archive";
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private final MigrationItemIntake intake;
-    private final JdbcTemplate jdbc;
+    private final BlobLedger ledger;
 
-    public record BlobRow(long id, String blobKeyHash, String locatorJson, String filename, String mediaType,
-                          Long declaredSize, long transferredBytes, String actualSha256, String status) {
-
-        public boolean transferred() {
-            return "COMPLETED".equals(status) && actualSha256 != null;
-        }
-    }
-
-    /** blob 키 — 잡 안에서 첨부 한 버전을 가리킨다(원장 source_key는 이 값의 해시). */
+    /** blob 키 — 잡 안에서 첨부 한 버전(ASCII: 숫자 id만 쓴다). */
     public static String blobKey(ArchiveAttachmentRef ref) {
-        return KIND + ":attachment/" + ref.originalAttachmentId() + "/v" + ref.version();
+        return "confluence-archive:attachment/" + ref.originalAttachmentId() + "/v" + ref.version();
     }
 
     public static DiscoveredBlob toBlob(String pageExternalId, ArchiveAttachmentRef ref) {
         ObjectNode locator = JSON.createObjectNode();
-        locator.put("kind", KIND);
+        locator.put("kind", ConfluenceArchiveBlobSourceOpener.KIND);
         locator.put("pageId", ref.pageId());
         locator.put("attachmentId", ref.attachmentId());
         locator.put("originalAttachmentId", ref.originalAttachmentId());
@@ -68,18 +58,18 @@ public class ConfluenceArchiveBlobLedger {
                 ref.fileSize() < 0 ? null : ref.fileSize(), null, String.valueOf(ref.version()));
     }
 
-    /** locator → 첨부 참조(W2 전송기가 바이트를 열 때). */
+    /** locator → 첨부 참조. */
     public static ArchiveAttachmentRef refOf(String locatorJson) {
         try {
             JsonNode n = JSON.readTree(locatorJson);
-            if (!KIND.equals(n.path("kind").asText())) {
-                throw new IllegalArgumentException("not a confluence-archive locator");
+            if (!ConfluenceArchiveBlobSourceOpener.KIND.equalsIgnoreCase(n.path("kind").asText())) {
+                throw new IllegalArgumentException("not a confluence archive locator");
             }
             return new ArchiveAttachmentRef(n.path("pageId").asText(), n.path("attachmentId").asText(),
                     n.path("originalAttachmentId").asText(), n.path("version").asInt(1), n.path("fileName").asText(),
                     n.path("mediaType").asText(""), n.path("fileSize").asLong(-1), n.path("current").asBoolean(true));
         } catch (IOException e) {
-            throw new IllegalArgumentException("invalid confluence-archive locator", e);
+            throw new IllegalArgumentException("invalid confluence archive locator", e);
         }
     }
 
@@ -88,40 +78,38 @@ public class ConfluenceArchiveBlobLedger {
         return blobs.isEmpty() ? 0 : intake.upsertBlobs(jobId, blobs);
     }
 
-    public List<BlobRow> forItem(long jobId, long itemId) {
-        return jdbc.query("""
-                SELECT id, source_key, source_locator, filename, media_type, declared_size, transferred_bytes,
-                       actual_sha256, status
-                  FROM migration_blob
-                 WHERE job_id = ? AND item_id = ?
-                 ORDER BY id
-                """, (rs, n) -> new BlobRow(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4),
-                rs.getString(5), (Long) rs.getObject(6), rs.getLong(7), rs.getString(8), rs.getString(9)),
-                jobId, itemId);
+    public List<BlobLedger.BlobRow> forItem(long jobId, long itemId) {
+        return ledger.forItem(jobId, itemId);
     }
 
     /**
-     * 전송된 현재본 첨부 → 정규화기의 해결된 자산(참조 키 `attachment:파일명` — DC 경로와 같다).
-     * 이전 버전 blob은 본문에서 참조하지 않으므로 자산이 아니다.
+     * 확정(위키에 올라간) 현재본 첨부 → 해결된 자산(참조 키 `attachment:파일명` — DC 경로와 같다).
      */
-    public static ResolvedMigrationAsset asset(BlobRow row) {
+    public static ResolvedMigrationAsset asset(BlobLedger.BlobRow row) {
         ArchiveAttachmentRef ref = refOf(row.locatorJson());
         String type = row.mediaType() == null || row.mediaType().isBlank()
                 ? "application/octet-stream" : row.mediaType();
         String reference = ConfluenceMediaReference.attachment(ref.fileName());
-        return new ResolvedMigrationAsset(mediaId(reference), reference, ref.fileName(), type,
+        return new ResolvedMigrationAsset(mediaId(ref.fileName()), reference, ref.fileName(), type,
                 row.transferredBytes(), row.actualSha256().toLowerCase(Locale.ROOT),
                 type.startsWith("image/") ? DocumentIrAssetRole.INLINE : DocumentIrAssetRole.ATTACHMENT);
     }
 
-    /** DC MEDIA_COPY와 같은 규칙(파일명에서 결정적) — 같은 문서를 DC 델타가 다시 정규화해도 IR이 흔들리지 않는다. */
-    static String mediaId(String reference) {
-        String filename = reference.substring("attachment:".length());
+    /** DC MEDIA_COPY와 같은 규칙(파일명에서 결정적). */
+    static String mediaId(String filename) {
         try {
             return "media-" + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
                     .digest(filename.getBytes(StandardCharsets.UTF_8))).substring(0, 16);
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);
+        }
+    }
+
+    static boolean isCurrent(BlobLedger.BlobRow row) {
+        try {
+            return refOf(row.locatorJson()).current();
+        } catch (IllegalArgumentException e) {
+            return false;
         }
     }
 }

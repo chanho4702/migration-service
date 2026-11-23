@@ -106,7 +106,7 @@ class ConfluenceArchiveLedgerPipelineTest extends WikiImportTestSupport {
     }
 
     @Test
-    void zip_아카이브를_끝까지_옮기고_첨부는_blob_원장에_위치만_남기며_재실행해도_늘지_않는다() throws Exception {
+    void zip_아카이브를_첨부까지_위키에_확정하고_COMPLETED로_끝나며_재실행해도_늘지_않는다() throws Exception {
         SyntheticConfluenceArchive.Options o = options();
         SyntheticConfluenceArchive.write(dir.resolve("space.zip"), o);
         MigrationJob job = archiveJob("wiki.example.com", relative(dir.resolve("space.zip")));
@@ -139,21 +139,23 @@ class ConfluenceArchiveLedgerPipelineTest extends WikiImportTestSupport {
         assertThat(wiki.commentsOf(target("wiki.example.com", pageId(4)))).hasSize(2);
         assertThat(wiki.commentsOf(target("wiki.example.com", pageId(1)))).isEmpty();
 
-        // 첨부: 위치만 원장에(W2 전) — PENDING이라 잡은 닫히지 않는다
-        assertThat(jdbc.queryForObject("SELECT count(*) FROM migration_blob WHERE job_id = ? AND status = 'PENDING'",
+        // 첨부: 통합 포트(CONFLUENCE_ARCHIVE opener)로 위키에 확정 — 크기·sha256이 원본 바이트와 같다
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM migration_blob WHERE job_id = ? AND status = 'COMPLETED'",
                 Integer.class, job.getId())).isEqualTo(o.pages);
         String locator = jdbc.queryForObject("SELECT source_locator FROM migration_blob WHERE job_id = ? ORDER BY id LIMIT 1",
                 String.class, job.getId());
-        assertThat(json.readTree(locator).path("kind").asText()).isEqualTo("confluence-archive");
+        assertThat(json.readTree(locator).path("kind").asText()).isEqualTo(ConfluenceArchiveBlobSourceOpener.KIND);
         assertThat(ConfluenceArchiveBlobLedger.refOf(locator).version()).isEqualTo(2);
-        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus()).isEqualTo(MigrationJobStatus.RUNNING);
-        assertThat(issueCodes(job.getId())).contains(ConfluenceArchiveIssues.MEDIA_TRANSFER_PENDING);
-
-        // W2가 열 원본 바이트가 locator로 실제로 열린다
-        var reader = sessions.reader(job.getId(), sources.findById(job.getId()).orElseThrow());
-        try (InputStream in = reader.openAttachment(reader.locate(ConfluenceArchiveBlobLedger.refOf(locator)))) {
-            assertThat(in.readAllBytes()).isEqualTo(SyntheticConfluenceArchive.attachmentBytes(0, 2, o.attachmentBytes));
+        for (int i = 0; i < o.pages; i++) {
+            FakeWikiImportServer.FakePage page = wiki.page(target("wiki.example.com", pageId(i)));
+            byte[] bytes = SyntheticConfluenceArchive.attachmentBytes(i, 2, o.attachmentBytes);
+            var file = page.attachment("file-" + i + ".bin").orElseThrow(() -> new AssertionError("첨부 없음"));
+            assertThat(file.size).isEqualTo(bytes.length);
+            assertThat(file.checksum).isEqualTo(sha256(bytes));
         }
+        // 첨부까지 끝났으니 잡이 마감된다(blob PENDING이 남으면 원장이 닫지 않는다)
+        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus()).isIn(MigrationJobStatus.COMPLETED,
+                MigrationJobStatus.COMPLETED_WITH_WARNINGS);
 
         // 재실행(새 잡, 같은 원본) — 문서·리비전이 늘지 않는다
         MigrationJob again = archiveJob("wiki.example.com", relative(dir.resolve("space.zip")));
@@ -162,6 +164,8 @@ class ConfluenceArchiveLedgerPipelineTest extends WikiImportTestSupport {
         worker.drain(again.getId(), 500, () -> NOW);
         assertThat(wiki.pageCount()).isEqualTo(o.pages);
         assertThat(wiki.pages()).allSatisfy(page -> assertThat(page.revisions).hasSize(3));
+        // 같은 첨부를 다시 쌓지 않는다
+        assertThat(wiki.pages()).allSatisfy(page -> assertThat(page.attachments).hasSize(1));
     }
 
     @Test
@@ -283,7 +287,7 @@ class ConfluenceArchiveLedgerPipelineTest extends WikiImportTestSupport {
     }
 
     @Test
-    void 매핑에_없는_스페이스는_발견하지_않고_새로_만들기는_위키_연결_전까지_조용히_떨어뜨리지_않는다() throws Exception {
+    void 매핑에_없는_스페이스는_발견하지_않고_새로_만들기_매핑은_위키에_스페이스를_만들어_넣는다() throws Exception {
         SyntheticConfluenceArchive.Options o = options();
         o.site = true;
         o.pages = 8;
@@ -297,19 +301,25 @@ class ConfluenceArchiveLedgerPipelineTest extends WikiImportTestSupport {
         assertThat(runner.runNow(onlyEng.getId(), NOW).discovered()).isEqualTo(5);
         assertThat(issueCodes(onlyEng.getId())).contains(ConfluenceArchiveIssues.SPACE_NOT_MAPPED);
 
-        // 새로 만들기 매핑 — 스페이스 생성 연결(W3) 전에는 잡 대상으로 떨어뜨리지 않고 데드레터로 알린다
+        // 새로 만들기 매핑 — 위키 POST /spaces(키 멱등)로 만든 스페이스에 OPS 트리가 들어간다
         MigrationJob create = archiveJob("create.example.com", relative(dir.resolve("site.zip")));
         spaceMappings.save(MigrationSpaceMapping.of(create.getId(), "ENG", spaceId, null, null));
         spaceMappings.save(MigrationSpaceMapping.of(create.getId(), "OPS", null, "ops", "운영"));
         runner.runNow(create.getId(), NOW);
         migrations.start(ADMIN, create.getId(), NOW);
         worker.drain(create.getId(), 500, () -> NOW);
-        assertThat(jdbc.queryForList("SELECT DISTINCT last_error_code FROM migration_item WHERE job_id = ? "
-                + "AND status = 'DEAD_LETTER'", String.class, create.getId()))
-                .containsExactly(ConfluenceArchiveIssues.SPACE_CREATE_UNSUPPORTED);
-        assertThat(jdbc.queryForObject("SELECT count(*) FROM migration_item WHERE job_id = ? AND status = 'DEAD_LETTER'",
-                Integer.class, create.getId())).isEqualTo(3);
-        assertThat(wiki.pages()).allSatisfy(page -> assertThat(page.spaceId).isEqualTo(spaceId));
+        assertThat(items.findByJobIdAndStatusOrderByIdAsc(create.getId(), MigrationItemStatus.DEAD_LETTER)).isEmpty();
+        Long created = jdbc.queryForObject("SELECT target_space_id FROM migration_space_mapping "
+                + "WHERE job_id = ? AND source_space_key = 'OPS'", Long.class, create.getId());
+        assertThat(created).isNotNull().isNotEqualTo(spaceId);
+        for (int i = 0; i < o.pages; i++) {
+            long expected = i >= o.secondSpaceFrom ? created : spaceId;
+            assertThat(wiki.page(target("create.example.com", pageId(i))).spaceId).as("page " + i).isEqualTo(expected);
+        }
+    }
+
+    private static String sha256(byte[] bytes) throws Exception {
+        return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
     }
 
     private long target(String instance, long sourcePageId) {
