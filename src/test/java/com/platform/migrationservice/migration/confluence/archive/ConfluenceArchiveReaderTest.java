@@ -235,6 +235,21 @@ class ConfluenceArchiveReaderTest {
     }
 
     @Test
+    void 지워진_사용자에게_걸린_제한은_버리지_않고_대조_불가_표식으로_남긴다() throws Exception {
+        SyntheticConfluenceArchive.Options o = new SyntheticConfluenceArchive.Options();
+        o.pages = 2;
+        o.restrictionUserKey = "8a7f8deleted";
+        try (ConfluenceArchiveReader reader = openZip(o)) {
+            ArchivePageBundle bundle = reader.assemble(Long.toString(pageId(0)), 0, false);
+            JsonNode users = bundle.snapshot().at("/content/restrictions/read/users");
+            // 버리면 그 사용자만 걸린 제한이 "제한 없음"이 되어 문서가 열린다 — 표식이 남아 적용기가 fail-closed로 간다
+            assertThat(users).hasSize(1);
+            assertThat(users.get(0).path("username").asText()).isEqualTo("archive-unresolved:8a7f8deleted");
+            assertThat(bundle.issues()).extracting(ArchiveIssue::code).contains(ArchiveCodes.USER_UNRESOLVED);
+        }
+    }
+
+    @Test
     void 풀린_디렉터리_내보내기도_같은_결과다() throws Exception {
         SyntheticConfluenceArchive.Options o = new SyntheticConfluenceArchive.Options();
         o.pages = 5;

@@ -94,6 +94,9 @@ public final class ConfluenceArchiveIndexer {
         long[] issueCount = {0};
         long[] stored = {0};
         long started = System.nanoTime();
+        long rows;
+        int segmentCount;
+        long segmentBytes;
 
         try (ArchiveSegmentStore.Writer segments = new ArchiveSegmentStore.Writer(workDir);
              ExternalSortedIndex.Writer index = new ExternalSortedIndex.Writer(
@@ -129,31 +132,53 @@ public final class ConfluenceArchiveIndexer {
                     index.add(key, payload.array().clone());
                 }
             });
-            long rows = index.finish();
+            rows = index.finish();
+            segmentCount = segments.segments();
+            segmentBytes = segments.totalBytes();
+        }
+        // 여기부터는 writer가 전부 닫힌(버퍼를 다 내린) 뒤다 — 닫기 전에 완료 표시를 게시하면, 닫다가 죽었을 때
+        // 잘린 마지막 세그먼트를 다음 실행이 "완료된 색인"으로 재사용한다(리뷰 63 P2).
+        fsync(workDir);
+        try (var writer = Files.newBufferedWriter(workDir.resolve(ISSUES_FILE), StandardCharsets.UTF_8)) {
+            for (ArchiveIssue issue : issues) {
+                writer.write(issue.severity() + "|" + issue.code() + "|" + issue.ref());
+                writer.newLine();
+            }
+        }
+        Properties props = new Properties();
+        props.setProperty("fingerprint", fingerprint);
+        props.setProperty("storedObjects", Long.toString(stored[0]));
+        props.setProperty("indexRows", Long.toString(rows));
+        props.setProperty("segments", Integer.toString(segmentCount));
+        props.setProperty("segmentBytes", Long.toString(segmentBytes));
+        props.setProperty("entitiesBytes", Long.toString(layout.entities().size()));
+        props.setProperty("issues", Long.toString(issueCount[0]));
+        props.setProperty("millis", Long.toString((System.nanoTime() - started) / 1_000_000));
+        classCounts.forEach((cls, n) -> props.setProperty("class." + cls, Long.toString(n)));
+        // 완료 표시는 마지막에, 임시 파일 → 이동으로(반쯤 쓴 manifest가 완료로 읽히지 않게)
+        Path tmp = workDir.resolve(MANIFEST + ".tmp");
+        try (var out = java.nio.channels.FileChannel.open(tmp, java.nio.file.StandardOpenOption.CREATE,
+                java.nio.file.StandardOpenOption.TRUNCATE_EXISTING, java.nio.file.StandardOpenOption.WRITE)) {
+            java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+            props.store(bytes, "confluence archive index");
+            out.write(ByteBuffer.wrap(bytes.toByteArray()));
+            out.force(true);
+        }
+        Files.move(tmp, workDir.resolve(MANIFEST), java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+    }
 
-            try (var writer = Files.newBufferedWriter(workDir.resolve(ISSUES_FILE), StandardCharsets.UTF_8)) {
-                for (ArchiveIssue issue : issues) {
-                    writer.write(issue.severity() + "|" + issue.code() + "|" + issue.ref());
-                    writer.newLine();
+    /** 세그먼트·색인 파일을 디스크까지 내린다(완료 표시를 게시하기 전에). */
+    private static void fsync(Path workDir) throws IOException {
+        try (Stream<Path> files = Files.list(workDir)) {
+            for (Path p : (Iterable<Path>) files::iterator) {
+                String name = p.getFileName().toString();
+                if (Files.isRegularFile(p) && (name.startsWith("seg-") || name.equals(INDEX_FILE))) {
+                    try (var ch = java.nio.channels.FileChannel.open(p, java.nio.file.StandardOpenOption.WRITE)) {
+                        ch.force(true);
+                    }
                 }
             }
-            Properties props = new Properties();
-            props.setProperty("fingerprint", fingerprint);
-            props.setProperty("storedObjects", Long.toString(stored[0]));
-            props.setProperty("indexRows", Long.toString(rows));
-            props.setProperty("segments", Integer.toString(segments.segments()));
-            props.setProperty("segmentBytes", Long.toString(segments.totalBytes()));
-            props.setProperty("entitiesBytes", Long.toString(layout.entities().size()));
-            props.setProperty("issues", Long.toString(issueCount[0]));
-            props.setProperty("millis", Long.toString((System.nanoTime() - started) / 1_000_000));
-            classCounts.forEach((cls, n) -> props.setProperty("class." + cls, Long.toString(n)));
-            // 완료 표시는 마지막에, 임시 파일 → 이동으로(반쯤 쓴 manifest가 완료로 읽히지 않게)
-            Path tmp = workDir.resolve(MANIFEST + ".tmp");
-            try (OutputStream out = Files.newOutputStream(tmp)) {
-                props.store(out, "confluence archive index");
-            }
-            Files.move(tmp, workDir.resolve(MANIFEST), java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                    java.nio.file.StandardCopyOption.ATOMIC_MOVE);
         }
     }
 

@@ -73,6 +73,11 @@ public final class RangeSeekableByteChannel implements SeekableByteChannel {
         return data;
     }
 
+    /** 원본 객체 버전 지문(S3 ETag). 모르면 null. */
+    public String versionTag() {
+        return reader.versionTag();
+    }
+
     @Override
     public int write(ByteBuffer src) {
         throw new NonWritableChannelException();

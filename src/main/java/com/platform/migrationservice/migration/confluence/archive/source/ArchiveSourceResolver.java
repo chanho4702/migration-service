@@ -58,10 +58,18 @@ public final class ArchiveSourceResolver {
             return new DirectoryArchiveSource(path, location, limits);
         }
         if (Files.isRegularFile(path) && location.toLowerCase(Locale.ROOT).endsWith(".zip")) {
+            FileChannel channel;
             try {
-                return new ZipArchiveSource(FileChannel.open(path, StandardOpenOption.READ), location, workDir, limits);
+                channel = FileChannel.open(path, StandardOpenOption.READ);
             } catch (IOException e) {
                 throw ArchiveException.io(location, e);
+            }
+            try {
+                return new ZipArchiveSource(channel, location, workDir, limits);
+            } catch (RuntimeException e) {
+                // 손상된 zip이면 생성자가 던진다 — 연 채널을 닫지 않으면 잡마다 파일 핸들·잠금이 샌다(리뷰 63 P2).
+                closeQuietly(channel);
+                throw e;
             }
         }
         throw new ArchiveException(ArchiveCodes.SOURCE_UNSUPPORTED, location);
@@ -101,12 +109,35 @@ public final class ArchiveSourceResolver {
         if (!location.toLowerCase(Locale.ROOT).endsWith(".zip")) {
             throw new ArchiveException(ArchiveCodes.SOURCE_UNSUPPORTED, "s3 source must be a zip object");
         }
+        RangeReader reader;
         try {
-            RangeReader reader = s3.open(location);
-            return new ZipArchiveSource(new RangeSeekableByteChannel(reader, S3_BLOCK, S3_BLOCKS),
-                    reader.label(), workDir, limits);
+            reader = s3.open(location);
         } catch (IOException e) {
             throw ArchiveException.io("s3 source", e);
+        }
+        RangeSeekableByteChannel channel = null;
+        try {
+            channel = new RangeSeekableByteChannel(reader, S3_BLOCK, S3_BLOCKS);
+            return new ZipArchiveSource(channel, reader.label(), workDir, limits);
+        } catch (IOException | RuntimeException e) {
+            // 채널을 닫으면 리더(소유한 S3 클라이언트)도 닫힌다. 채널을 못 만들었으면 리더를 직접 닫는다.
+            if (channel != null) {
+                closeQuietly(channel);
+            } else {
+                closeQuietly(reader);
+            }
+            if (e instanceof IOException io) {
+                throw ArchiveException.io("s3 source", io);
+            }
+            throw (RuntimeException) e;
+        }
+    }
+
+    private static void closeQuietly(AutoCloseable resource) {
+        try {
+            resource.close();
+        } catch (Exception ignored) {
+            // 실패 경로의 정리 — 원래 예외를 가리지 않는다
         }
     }
 }

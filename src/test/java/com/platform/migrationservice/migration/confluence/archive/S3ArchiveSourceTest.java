@@ -99,6 +99,27 @@ class S3ArchiveSourceTest {
     }
 
     @Test
+    void 읽는_도중_객체가_덮어쓰이면_섞어_읽지_않고_원본_변경으로_멈춘다() throws Exception {
+        try (S3Client client = client()) {
+            client.putObject(b -> b.bucket(BUCKET).key("moving.bin"), RequestBody.fromBytes(new byte[]{1, 2, 3, 4, 5, 6}));
+        }
+        try (RangeReader reader = factory().open("s3://" + BUCKET + "/moving.bin", null)) {
+            assertThat(reader.length()).isEqualTo(6);
+            assertThat(reader.versionTag()).isNotBlank();
+            byte[] first = new byte[2];
+            reader.readFully(0, first, 0, 2);
+            assertThat(first).containsExactly(1, 2);
+            try (S3Client client = client()) {
+                client.putObject(b -> b.bucket(BUCKET).key("moving.bin"),
+                        RequestBody.fromBytes(new byte[]{9, 9, 9, 9, 9, 9}));
+            }
+            assertThatThrownBy(() -> reader.readFully(2, new byte[2], 0, 2))
+                    .isInstanceOf(ArchiveException.class)
+                    .extracting("code").isEqualTo(ArchiveCodes.SOURCE_CHANGED);
+        }
+    }
+
+    @Test
     void 잡_비밀_JSON이_env보다_우선하고_없는_키는_FileNotFound다() throws Exception {
         S3RangeReaderFactory wrongEnv = new S3RangeReaderFactory("http://127.0.0.1:1", "us-east-1", "x", "y", true);
         String secret = "{\"accessKeyId\":\"test\",\"secretAccessKey\":\"test\",\"region\":\"us-east-1\",\"endpoint\":\""

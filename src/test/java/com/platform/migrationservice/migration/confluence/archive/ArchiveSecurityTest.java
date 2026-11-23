@@ -227,6 +227,20 @@ class ArchiveSecurityTest {
     }
 
     @Test
+    void 손상된_zip을_열다_실패하면_파일_핸들을_닫는다() throws Exception {
+        Path mount = Files.createDirectories(tmp.resolve("mount"));
+        Path broken = mount.resolve("broken.zip");
+        Files.write(broken, new byte[]{'P', 'K', 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+        ArchiveSourceResolver resolver = new ArchiveSourceResolver(mount, ArchiveLimits.defaults(), null);
+        assertThatThrownBy(() -> resolver.resolve("broken.zip", tmp.resolve("w")))
+                .isInstanceOf(ArchiveException.class)
+                .extracting("code").isEqualTo(ArchiveCodes.ZIP_CORRUPT);
+        // Windows는 열린 파일을 지우지 못한다 — 채널이 닫혔으면 지워진다
+        Files.delete(broken);
+        assertThat(Files.exists(broken)).isFalse();
+    }
+
+    @Test
     void 엔트리_수_상한을_넘는_zip은_시작_전에_거부한다() throws Exception {
         Path zip = tmp.resolve("many.zip");
         try (ZipOutputStream z = new ZipOutputStream(Files.newOutputStream(zip))) {

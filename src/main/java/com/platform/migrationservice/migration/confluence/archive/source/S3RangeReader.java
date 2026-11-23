@@ -73,13 +73,23 @@ public final class S3RangeReader implements RangeReader {
         if (position < 0 || position + len > length()) {
             throw new IOException("S3 구간이 객체 밖입니다: " + label());
         }
-        GetObjectRequest request = GetObjectRequest.builder().bucket(bucket).key(key)
-                .range("bytes=" + position + "-" + (position + len - 1)).build();
+        // HEAD 때의 ETag로 고정한다 — 그 사이 객체가 덮어쓰여도 옛 블록과 새 블록을 섞어 읽지 않는다(리뷰 63 P2).
+        GetObjectRequest.Builder builder = GetObjectRequest.builder().bucket(bucket).key(key)
+                .range("bytes=" + position + "-" + (position + len - 1));
+        String tag = versionTag();
+        if (tag != null && !tag.isBlank()) {
+            builder.ifMatch(tag);
+        }
+        GetObjectRequest request = builder.build();
         try (ResponseInputStream<GetObjectResponse> in = client.getObject(request)) {
             readExactly(in, target, offset, len);
         } catch (NoSuchKeyException e) {
             throw new FileNotFoundException(label());
         } catch (S3Exception e) {
+            if (e.statusCode() == 412) {
+                throw new com.platform.migrationservice.migration.confluence.archive.ArchiveException(
+                        com.platform.migrationservice.migration.confluence.archive.ArchiveCodes.SOURCE_CHANGED, label());
+            }
             throw new IOException("S3 GET 실패(" + e.statusCode() + "): " + label());
         } catch (SdkException e) {
             throw new IOException("S3 GET 실패: " + label(), e);

@@ -14,6 +14,8 @@ public final class ArchiveCodes {
     public static final String SOURCE_NOT_FOUND = "ARCHIVE_SOURCE_NOT_FOUND";
     public static final String SOURCE_UNSUPPORTED = "ARCHIVE_SOURCE_UNSUPPORTED";
     public static final String IO_FAILED = "ARCHIVE_IO_FAILED";
+    /** 읽는 도중 원본 객체가 바뀌었다(S3 If-Match 412) — 섞인 블록으로 읽지 않는다. 새 원본으로 잡을 다시 만든다. */
+    public static final String SOURCE_CHANGED = "ARCHIVE_SOURCE_CHANGED";
 
     // ── zip 구조·보안 ──
     public static final String ZIP_CORRUPT = "ARCHIVE_ZIP_CORRUPT";

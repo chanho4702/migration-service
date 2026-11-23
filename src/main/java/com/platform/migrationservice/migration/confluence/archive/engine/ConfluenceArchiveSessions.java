@@ -32,7 +32,9 @@ import java.util.Map;
  * 다시 여는 비용은 zip 중앙 디렉터리 색인 열기 + entities 색인 열기(초 단위)다. 다중 노드는 각자 만들거나
  * 스테이징을 공유 볼륨에 둔다(E-1 X-7 결정).
  *
- * 유휴 세션은 닫고(기본 30분), 동시에 여는 잡 수는 상한이 있다(기본 4) — 넘으면 가장 오래 안 쓴 것을 닫는다.
+ * 유휴 세션은 닫는다(기본 30분, 마지막 사용 기준 — 발견은 배치마다 {@link #touch}한다). 동시에 여는 잡 수 상한
+ * (기본 4)을 넘으면 <b>1분 넘게 안 쓴</b> 세션만 닫는다 — 쓰는 중인 세션을 닫으면 그 잡의 발견·첨부 스트림이 닫힌
+ * 채널을 만나 서로 쫓아내기를 반복한다(리뷰 63 P1, 노션 세션과 같은 지적). 바쁜 세션뿐이면 상한을 잠시 넘긴다.
  */
 @Component
 @Slf4j
@@ -45,6 +47,7 @@ public class ConfluenceArchiveSessions {
     private final ZoneId serverZone;
     private final int maxSessions;
     private final Duration idle;
+    private static final Duration BUSY_WINDOW = Duration.ofMinutes(1);
     private final ArchiveLimits limits = ArchiveLimits.defaults();
     private final Map<Long, Entry> sessions = new LinkedHashMap<>(16, 0.75f, true);
 
@@ -86,12 +89,27 @@ public class ConfluenceArchiveSessions {
                 opened.close();
                 return raced.reader();
             }
-            while (sessions.size() >= maxSessions) {
-                Long eldest = sessions.keySet().iterator().next();
-                closeQuietly(sessions.remove(eldest));
+            long now = System.nanoTime();
+            var it = sessions.entrySet().iterator();
+            while (sessions.size() >= maxSessions && it.hasNext()) {
+                var e = it.next(); // 접근 순서 — 가장 오래 안 쓴 것부터
+                if (now - e.getValue().lastUsed()[0] > BUSY_WINDOW.toNanos()) {
+                    closeQuietly(e.getValue());
+                    it.remove();
+                }
             }
             sessions.put(jobId, new Entry(opened, fingerprint, new long[]{System.nanoTime()}));
             return opened;
+        }
+    }
+
+    /** 이 잡의 세션을 지금 쓰고 있다고 알린다(긴 순회가 유휴로 닫히지 않게). */
+    public void touch(long jobId) {
+        synchronized (sessions) {
+            Entry entry = sessions.get(jobId);
+            if (entry != null) {
+                entry.lastUsed()[0] = System.nanoTime();
+            }
         }
     }
 

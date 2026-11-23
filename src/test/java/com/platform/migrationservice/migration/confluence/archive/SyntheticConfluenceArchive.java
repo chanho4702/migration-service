@@ -49,6 +49,8 @@ public final class SyntheticConfluenceArchive {
         /** 0보다 크면 이 인덱스부터의 페이지는 두 번째 스페이스(키 {@link #secondSpaceKey})의 별도 트리다(사이트 내보내기). */
         public int secondSpaceFrom = 0;
         public String secondSpaceKey = "OPS";
+        /** 0번 문서 보기 제한에 거는 사용자 key. 정의되지 않은 key면 "지워진 사용자"가 된다. */
+        public String restrictionUserKey = null;
         public String prefix = "";
         public Zip64Mode zip64 = Zip64Mode.AsNeeded;
         /** 첨부 엔트리를 빼먹을 페이지 인덱스(-1이면 없음) — 엔트리 누락 검증용. */
@@ -280,7 +282,11 @@ public final class SyntheticConfluenceArchive {
                 w.writeEndElement();
                 obj(w, "ContentPermission", "com.atlassian.confluence.security", "id", "8101");
                 text(w, "type", "View");
-                userRef(w, o, "userSubject", "userName", 0);
+                if (o.restrictionUserKey != null) {
+                    ref(w, "userSubject", "ConfluenceUserImpl", "com.atlassian.confluence.user", "key", o.restrictionUserKey);
+                } else {
+                    userRef(w, o, "userSubject", "userName", 0);
+                }
                 ref(w, "owningSet", "ContentPermissionSet", "com.atlassian.confluence.security", "id", "8001");
                 w.writeEndElement();
                 obj(w, "ContentPermission", "com.atlassian.confluence.security", "id", "8102");

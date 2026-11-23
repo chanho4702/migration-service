@@ -350,10 +350,16 @@ public final class ConfluenceArchiveAssembler {
                     continue;
                 }
                 Person person = person(permission, issues, "userSubject", "userName");
+                ObjectNode row = (isRead ? readUsers : updateUsers).addObject();
                 if (person.username.isBlank() && person.email.isBlank()) {
+                    // 지워졌거나 못 찾는 사용자 — 버리면 그 사람만 걸린 제한이 "제한 없음"이 되어 문서가 열린다.
+                    // 대조될 수 없는 표식을 남겨 제한 적용기가 fail-closed(요청자 단독)로 가게 한다(CLAUDE.md 장애 전파).
+                    String key = permission.refId("userSubject").orElse(permission.textOr("?", "userName"));
+                    row.put("username", "archive-unresolved:" + key);
+                    row.put("displayName", "");
+                    row.put("email", "");
                     continue;
                 }
-                ObjectNode row = (isRead ? readUsers : updateUsers).addObject();
                 row.put("username", person.username);
                 row.put("displayName", person.displayName);
                 row.put("email", person.email);

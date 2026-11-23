@@ -87,6 +87,7 @@ public class ConfluenceArchiveDiscoverySource implements MigrationDiscoverySourc
                     batch.add(item(summary));
                 }
                 if (batch.size() >= BATCH) {
+                    sessions.touch(context.jobId());
                     flush(context, batch, last[0]);
                 }
             });
