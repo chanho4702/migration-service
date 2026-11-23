@@ -89,6 +89,7 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
     @Autowired FakePermissionClient permissions;
     @Autowired NotionExportSessions sessions;
     @Autowired NotionApiDiscoverySource apiDiscovery;
+    @Autowired com.platform.migrationservice.migration.MigrationBlobRetryService blobRetry;
     @Autowired com.platform.migrationservice.migration.MigrationItemIntake intake;
     @Value("${platform.migration.source-dir}") String sourceDir;
 
@@ -280,6 +281,40 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
                 job.getId())).containsExactlyInAnyOrder(ids.root(), ids.child(), ids.database(), ids.row(), ids.row2());
         assertThat(done).contains(NotionApiDiscoverySource.ROOTS, NotionApiDiscoverySource.EXPAND);
         assertThat(cursors).allSatisfy(cursor -> assertThat(cursor.length()).isLessThan(200));
+    }
+
+    @Test
+    void 데드레터_첨부를_되살리면_문서는_다시_쓰지_않고_그_첨부만_올려_본문_참조를_고친다() throws Exception {
+        // BE1 blobs/retry 계약 — 원본이 그대로여도 열린 blob이 있으면 SKIPPED로 닫지 말고 첨부만 처리한다
+        SyntheticNotionExport.seed(8).pages(3).fanout(3).databases(0).attachmentsPerPage(1).parts(1)
+                .write(exportDir);
+        MigrationJob job = exportJob("workspace-retry");
+        runner.runNow(job.getId(), NOW);
+        migrations.start(ADMIN, job.getId(), NOW);
+        wiki.failNextWith(400, "/raw");
+        java.util.concurrent.atomic.AtomicLong tick = new java.util.concurrent.atomic.AtomicLong();
+        worker.drain(job.getId(), 500, () -> NOW.plusSeconds(3600 * tick.incrementAndGet()));
+        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus())
+                .isEqualTo(MigrationJobStatus.COMPLETED_WITH_WARNINGS);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM migration_blob WHERE job_id = ? AND status = 'DEAD_LETTER'",
+                Long.class, job.getId())).isEqualTo(1);
+        Map<Long, Integer> revisions = new java.util.HashMap<>();
+        wiki.pages().forEach(page -> revisions.put(page.id, page.revisions.size()));
+        int uploadsBefore = wiki.rawUploads.get();
+
+        com.platform.migrationservice.migration.dto.MigrationBlobRetryResponse response = blobRetry.retry(ADMIN,
+                job.getId(), new com.platform.migrationservice.migration.dto.MigrationBlobRetryRequest(null, true, null));
+        assertThat(response.affectedBlobs()).isEqualTo(1);
+        worker.drain(job.getId(), 500, () -> NOW.plusSeconds(3600 * tick.incrementAndGet()));
+
+        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus()).isEqualTo(MigrationJobStatus.COMPLETED);
+        assertThat(jdbc.queryForList("SELECT status FROM migration_blob WHERE job_id = ?", String.class, job.getId()))
+                .containsOnly("COMPLETED");
+        assertThat(wiki.rawUploads.get() - uploadsBefore).isEqualTo(1);
+        assertThat(wiki.pages()).allSatisfy(page -> {
+            assertThat(page.revisions).hasSize(revisions.get(page.id));
+            assertThat(page.content).doesNotContain("](attachment:");
+        });
     }
 
     /* ── 도구 ─────────────────────────────────────────────── */

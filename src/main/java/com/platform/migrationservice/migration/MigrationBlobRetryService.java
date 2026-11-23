@@ -57,7 +57,9 @@ public class MigrationBlobRetryService {
     /** 열린 첨부가 있으면 문서를 다시 쓰지 않고 첨부만 처리하는 공급자(BlobLedger.hasOpen 계약). */
     static final java.util.Set<MigrationProvider> ATTACHMENT_ONLY = java.util.EnumSet.of(MigrationProvider.CONFLUENCE_DC,
             // 아카이브는 RESOLVE·VERIFY를 DC handler에 위임하고 MEDIA_COPY가 hasOpen을 본다 — 같은 계약이다(BE3).
-            MigrationProvider.CONFLUENCE_ARCHIVE);
+            MigrationProvider.CONFLUENCE_ARCHIVE,
+            // 노션 두 공급자도 unchanged + hasOpen이면 첨부만 처리한다(BE4).
+            MigrationProvider.NOTION, MigrationProvider.NOTION_EXPORT);
 
     private static final String ITEM_OPEN = "(i.status = 'COMPLETED' OR (i.status = 'PENDING' AND i.stage = 'EXTRACT'))";
 

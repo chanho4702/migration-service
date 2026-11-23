@@ -174,8 +174,11 @@ public class NotionStageHandlers {
                 return MigrationStageOutcome.ok();
             }
             if (Resolve.unchanged(deps, work)) {
-                attachments.skipUnchanged(work);
-                return MigrationStageOutcome.ok();
+                if (!support.blobs().ledger().hasOpen(work.jobId(), work.itemId())) {
+                    attachments.skipUnchanged(work);
+                    return MigrationStageOutcome.ok();
+                }
+                // 첨부 재시도(blobs/retry) — 문서는 그대로지만 열린 첨부는 받는다(끝난 첨부는 stage가 건너뛴다)
             }
             NotionAttachments.StageResult staged = attachments.stage(work);
             List<MigrationStageIssue> issues = new ArrayList<>(staged.issues());
@@ -293,7 +296,13 @@ public class NotionStageHandlers {
                     .orElse(null);
             if (existingPageId != null && work.sourceChecksum().equals(existing.orElseThrow().getSourceChecksum())) {
                 deps.pageWriter.resequence(actorId, existingPageId, work.siblingOrder());
-                deps.attachments.skipUnchanged(work);
+                if (deps.support.blobs().ledger().hasOpen(work.jobId(), work.itemId())) {
+                    // 첨부 재시도(blobs/retry, BE1 계약) — 문서는 다시 쓰지 않고(새 리비전 없음) 남은 첨부만 올려 본문
+                    // 참조를 고친다. 열린 blob을 SKIPPED로 닫으면 재시도한 첨부가 조용히 사라진다.
+                    issues.addAll(attachBody(work, existingPageId, markdown));
+                } else {
+                    deps.attachments.skipUnchanged(work);
+                }
                 return MigrationStageOutcome.page(existingPageId, issues);
             }
 

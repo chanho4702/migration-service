@@ -106,6 +106,10 @@ platform:
       max-history-version-bytes: ${MIGRATION_MAX_HISTORY_VERSION_BYTES:2097152}
       # 원본 DC 예산(초당 요청, 노드 전체 합). 잡 옵션 sourceRateLimit으로 원본별로 바꾼다(상한 200).
       rate-limit: ${MIGRATION_DC_RATE_LIMIT:20}
+    notion:
+      # 노드가 동시에 열어 두는 노션 내보내기 세션(잡당 하나) 상한과 유휴 정리 시간. 빌려 간 세션은 상한을 넘겨도 닫지 않는다.
+      export-sessions: ${MIGRATION_NOTION_EXPORT_SESSIONS:4}
+      export-session-idle: ${MIGRATION_NOTION_EXPORT_SESSION_IDLE:PT30M}
     worker:
       enabled: ${MIGRATION_WORKER_ENABLED:true}
       # lease는 하트비트(lease/3)가 연장한다 — 노드가 죽었을 때 회수까지 걸리는 시간이다.
