@@ -102,6 +102,43 @@ class MigrationStatusApiTest extends WikiImportTestSupport {
                 .param("limit", "2").with(asUser(ADMIN, "Admin"))).andReturn().getResponse().getContentAsString());
         assertThat(second.path("items")).hasSize(1);
         assertThat(second.path("nextAfter").isNull()).isTrue();
+
+        // page 방식은 앞쪽만(Codex 64 #12) — 깊은 OFFSET은 400으로 키셋을 안내한다
+        mvc.perform(get("/api/migration/{id}/items", jobId).param("page", "1").param("limit", "2")
+                        .with(asUser(ADMIN, "Admin")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items.length()").value(1));
+        mvc.perform(get("/api/migration/{id}/items", jobId).param("page", "201").param("limit", "50")
+                        .with(asUser(ADMIN, "Admin")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value(org.hamcrest.Matchers.containsString("after")));
+    }
+
+    @Test
+    void 노션_내보내기의_S3_원본은_프리플라이트와_잡_생성에서_막는다() throws Exception {
+        // 노션 S3 읽기는 아직 없다(Codex 63 P1) — 만들고 시작하면 실행마다 영구 실패하므로 입구에서 막는다
+        String preflight = mvc.perform(post("/api/migration/sources/preflight").with(asUser(GLOBAL, "Global"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsString(Map.of("provider", "NOTION_EXPORT",
+                                "location", Map.of("kind", "S3", "uri", "s3://exports/notion.zip")))))
+                .andReturn().getResponse().getContentAsString();
+        JsonNode checks = body(preflight);
+        assertThat(checks.path("blocked").asBoolean()).isTrue();
+        assertThat(checks.toString()).contains("SOURCE_UNSUPPORTED").doesNotContain("SOURCE_S3_NOT_PROBED");
+
+        mvc.perform(post("/api/migration").with(asUser(ADMIN, "Admin")).contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsString(Map.of("provider", "NOTION_EXPORT",
+                                "sourceInstanceId", "workspace-a", "targetSpaceId", spaceId, "mode", "IMPORT",
+                                "location", Map.of("kind", "S3", "uri", "s3://exports/notion.zip")))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value(org.hamcrest.Matchers.containsString("S3 원본은 아직")));
+        // 마운트 파트 중 하나만 S3여도 같다
+        mvc.perform(post("/api/migration").with(asUser(ADMIN, "Admin")).contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsString(Map.of("provider", "NOTION_EXPORT",
+                                "sourceInstanceId", "workspace-a", "targetSpaceId", spaceId, "mode", "IMPORT",
+                                "location", Map.of("kind", "MOUNT", "path", "a.zip",
+                                        "parts", java.util.List.of(Map.of("uri", "s3://exports/part-2.zip")))))))
+                .andExpect(status().isBadRequest());
     }
 
     @Test

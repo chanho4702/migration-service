@@ -53,7 +53,7 @@ public class MigrationHistoryExtractor {
                                              int currentVersion) {
         int keep = properties.historyVersions();
         if (keep <= 0 || currentVersion <= 1) {
-            payloads.write(work.itemId(), MigrationPayloadKind.HISTORY,
+            payloads.write(work.jobId(), work.itemId(), MigrationPayloadKind.HISTORY,
                     write(MigrationHistoryPayload.empty()));
             return List.of();
         }
@@ -66,7 +66,7 @@ public class MigrationHistoryExtractor {
                     fetchOne(work, credentials, fragment, number, issues);
             entry.ifPresent(entries::add);
         }
-        payloads.write(work.itemId(), MigrationPayloadKind.HISTORY,
+        payloads.write(work.jobId(), work.itemId(), MigrationPayloadKind.HISTORY,
                 write(MigrationHistoryPayload.of(entries)));
         return issues;
     }

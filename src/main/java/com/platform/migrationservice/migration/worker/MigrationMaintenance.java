@@ -47,6 +47,7 @@ public class MigrationMaintenance implements SmartLifecycle {
     private final JdbcTemplate jdbc;
     private final StagingVolume staging;
     private final MigrationMetrics metrics;
+    private final com.platform.migrationservice.migration.verify.MigrationReconciliationService reconciliation;
     private ScheduledExecutorService scheduler;
     private volatile boolean running;
     private final Instant startedAt = Instant.now();
@@ -55,7 +56,8 @@ public class MigrationMaintenance implements SmartLifecycle {
                                 MigrationDiscoveryRunner discovery, MigrationProgressSampler progress,
                                 MigrationPayloadStore payloads, MigrationJobRepository jobs,
                                 MigrationWorkerProperties properties, JdbcTemplate jdbc, StagingVolume staging,
-                                MigrationMetrics metrics) {
+                                MigrationMetrics metrics,
+                                com.platform.migrationservice.migration.verify.MigrationReconciliationService reconciliation) {
         this.service = service;
         this.heartbeat = heartbeat;
         this.discovery = discovery;
@@ -66,6 +68,7 @@ public class MigrationMaintenance implements SmartLifecycle {
         this.jdbc = jdbc;
         this.staging = staging;
         this.metrics = metrics;
+        this.reconciliation = reconciliation;
     }
 
     @Override
@@ -121,6 +124,7 @@ public class MigrationMaintenance implements SmartLifecycle {
             service.finalizeJobIfDrained(job.getId(), now);
         }
         discovery.resumeExpired(now);
+        reconciliation.reclaimStale(now);
     }
 
     void housekeeping() {
@@ -136,8 +140,13 @@ public class MigrationMaintenance implements SmartLifecycle {
         }
         jdbc.update("DELETE FROM migration_node WHERE heartbeat_at < ?", Timestamp.from(now.minus(Duration.ofHours(1))));
         jdbc.update("DELETE FROM migration_job_progress WHERE sampled_at < ?", Timestamp.from(now.minus(Duration.ofDays(2))));
+        // 샤드 카운터(V10 트리거)만 더한다 — 산출물 행 전체 sum은 300만 문서 잡에서 10분마다 풀스캔이었다(Codex 64 #8)
+        jdbc.update("""
+                DELETE FROM migration_payload_usage u
+                 WHERE NOT EXISTS (SELECT 1 FROM migration_job j WHERE j.id = u.job_id)
+                """);
         Long payloadBytes = jdbc.queryForObject(
-                "SELECT COALESCE(sum(size_bytes), 0) FROM migration_payload WHERE storage_ref IS NOT NULL", Long.class);
+                "SELECT COALESCE(sum(bytes), 0) FROM migration_payload_usage", Long.class);
         long bytes = payloadBytes == null ? 0 : payloadBytes;
         staging.resetTracked(bytes);
         metrics.payloadBytes(bytes);

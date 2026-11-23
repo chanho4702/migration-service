@@ -71,7 +71,7 @@ public class MigrationCommentExtractor {
         if (source.isEmpty()) {
             // payload를 지우지는 않는다. 원본에서 댓글이 사라진 경우 다음 RESOLVE가 이미 옮긴 댓글을
             // 지우지 않는 것과 같은 방향이다 — 이관은 더하기만 한다.
-            payloads.write(work.itemId(), MigrationPayloadKind.COMMENTS,
+            payloads.write(work.jobId(), work.itemId(), MigrationPayloadKind.COMMENTS,
                     write(MigrationCommentPayload.empty()));
             return List.of();
         }
@@ -109,7 +109,7 @@ public class MigrationCommentExtractor {
                     comment.path("history").path("createdDate").asText(""), markdown, inline));
         }
 
-        payloads.write(work.itemId(), MigrationPayloadKind.COMMENTS,
+        payloads.write(work.jobId(), work.itemId(), MigrationPayloadKind.COMMENTS,
                 write(MigrationCommentPayload.of(entries)));
         return issues;
     }

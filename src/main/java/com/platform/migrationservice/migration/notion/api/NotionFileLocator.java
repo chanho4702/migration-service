@@ -88,7 +88,39 @@ public record NotionFileLocator(String pageId, String blockId, String propertyId
         if (id == null) {
             return Optional.empty();
         }
-        return Optional.of(new NotionFileLocator(pageId, id, null, 0, body.path("name").asText(null)));
+        String name = body.path("name").asText("");
+        if (name.isBlank()) {
+            // 이미지·파일 블록은 name이 흔히 비어 있다 — 서명 URL 경로의 파일명을 이름으로만 쓴다(URL은 저장하지 않는다)
+            name = fileNameFromUrl(body.path("file").path("url").asText(""));
+        }
+        return Optional.of(new NotionFileLocator(pageId, id, null, 0, name.isBlank() ? null : name));
+    }
+
+    /** URL 경로의 마지막 세그먼트(퍼센트 디코딩). 쿼리(서명)는 버린다. 못 읽으면 빈 문자열. */
+    static String fileNameFromUrl(String url) {
+        if (url == null || url.isBlank()) {
+            return "";
+        }
+        try {
+            String path = java.net.URI.create(url.replace(" ", "%20")).getPath();
+            if (path == null) {
+                return "";
+            }
+            String last = path.substring(path.lastIndexOf('/') + 1);
+            return java.net.URLDecoder.decode(last.replace("+", "%2B"), java.nio.charset.StandardCharsets.UTF_8)
+                    .replaceAll("[\\\\/\\r\\n]", "").trim();
+        } catch (IllegalArgumentException exception) {
+            return "";
+        }
+    }
+
+    /** 이름이 없을 때 위치에서 만든 안정적인 이름 — 블록 id·속성·순번은 한 잡 안에서 유일하다. */
+    public String fallbackName() {
+        if (isBlock()) {
+            return "file-" + blockId.replace("-", "").substring(0, 12);
+        }
+        String property = propertyId == null ? "p" : propertyId.replaceAll("[^A-Za-z0-9]", "");
+        return "file-" + (property.isBlank() ? "p" : property) + "-" + index;
     }
 
     /** 페이지 속성 중 files 타입의 노션 호스팅 파일들. */

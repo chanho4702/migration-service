@@ -66,6 +66,26 @@ public class NotionBlobLedger {
         }
     }
 
+    /**
+     * 한 문서 안에서 첨부 파일명을 유일하게 만든다. 본문 참조(`attachment:파일명`)와 업로드 결과 대조가 파일명
+     * 기준이라, 같은 이름이 둘이면 뒤 파일이 앞 파일 자리를 덮고 두 참조가 한 첨부로 간다(Codex 65). 겹치면
+     * 확장자 앞에 안정적인 구분자(블록 id·경로 해시 앞부분)를 붙인다 — 재실행해도 같은 이름이다.
+     */
+    public static String uniqueName(java.util.Set<String> used, String name, String discriminator) {
+        String candidate = name;
+        if (!used.add(candidate.toLowerCase(Locale.ROOT))) {
+            int dot = name.lastIndexOf('.');
+            String stem = dot > 0 ? name.substring(0, dot) : name;
+            String extension = dot > 0 ? name.substring(dot) : "";
+            candidate = stem + "-" + discriminator + extension;
+            int counter = 2;
+            while (!used.add(candidate.toLowerCase(Locale.ROOT))) {
+                candidate = stem + "-" + discriminator + "-" + counter++ + extension;
+            }
+        }
+        return candidate;
+    }
+
     /** 파일명 확장자로 짐작한 MIME — 전송 단계가 바이트로 다시 판정한다. */
     public static String guessMediaType(String filename) {
         String lower = filename == null ? "" : filename.toLowerCase(Locale.ROOT);

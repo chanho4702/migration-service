@@ -18,6 +18,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -27,6 +28,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.LongFunction;
@@ -49,6 +51,10 @@ public class MigrationReconciliationService {
     public static final String GAP = "RECONCILIATION_GAP";
     public static final String ORPHAN = "RECONCILIATION_ORPHAN";
     static final int PAGE = 500;
+    /** 하트비트가 이만큼 끊기면 돌던 노드가 죽은 것으로 본다. */
+    static final Duration STALE = Duration.ofMinutes(5);
+    private static final Duration BEAT = Duration.ofSeconds(20);
+    private final java.util.concurrent.atomic.AtomicLong lastBeat = new java.util.concurrent.atomic.AtomicLong();
 
     private final JdbcTemplate jdbc;
     private final WikiImportApi wiki;
@@ -81,27 +87,49 @@ public class MigrationReconciliationService {
                          boolean explained, String error) {
     }
 
-    /** 비동기로 시작한다(이미 도는 중이면 그대로). */
+    /**
+     * 비동기로 시작한다(이미 도는 중이면 그대로). 도는 중이라도 하트비트가 {@link #STALE}보다 오래 끊겼으면 — 돌던 노드가
+     * 죽었다 — 넘겨받는다(Codex 63 P2 / 64 #9). 실행마다 토큰을 새로 받고, 결과·하트비트는 토큰이 맞을 때만 쓴다.
+     */
     public Report start(long jobId) {
+        String token = UUID.randomUUID().toString();
         int changed = jdbc.update("""
-                INSERT INTO migration_reconciliation (job_id, status, started_at) VALUES (?, 'RUNNING', now())
-                ON CONFLICT (job_id) DO UPDATE SET status = 'RUNNING', started_at = now(), error = NULL
+                INSERT INTO migration_reconciliation (job_id, status, started_at, run_token, heartbeat_at)
+                VALUES (?, 'RUNNING', now(), ?, now())
+                ON CONFLICT (job_id) DO UPDATE SET status = 'RUNNING', started_at = now(), error = NULL,
+                       run_token = EXCLUDED.run_token, heartbeat_at = now()
                  WHERE migration_reconciliation.status <> 'RUNNING'
-                """, jobId);
+                    OR migration_reconciliation.heartbeat_at IS NULL
+                    OR migration_reconciliation.heartbeat_at < now() - make_interval(secs => ?)
+                """, jobId, token, STALE.toSeconds());
         if (changed > 0) {
-            executor.execute(() -> runSafely(jobId));
+            executor.execute(() -> runSafely(jobId, token));
         }
         return latest(jobId).orElseThrow();
     }
 
     /** 지금 스레드에서 끝까지(테스트·도구). */
     public Report runNow(long jobId) {
+        String token = UUID.randomUUID().toString();
         jdbc.update("""
-                INSERT INTO migration_reconciliation (job_id, status, started_at) VALUES (?, 'RUNNING', now())
-                ON CONFLICT (job_id) DO UPDATE SET status = 'RUNNING', started_at = now(), error = NULL
-                """, jobId);
-        compute(jobId);
+                INSERT INTO migration_reconciliation (job_id, status, started_at, run_token, heartbeat_at)
+                VALUES (?, 'RUNNING', now(), ?, now())
+                ON CONFLICT (job_id) DO UPDATE SET status = 'RUNNING', started_at = now(), error = NULL,
+                       run_token = EXCLUDED.run_token, heartbeat_at = now()
+                """, jobId, token);
+        compute(jobId, token);
         return latest(jobId).orElseThrow();
+    }
+
+    /**
+     * 정비 루프: 하트비트가 끊긴 RUNNING을 FAILED로 — 화면이 "계산 중"에 영영 묶이지 않고 다시 시작할 수 있다. 몇 건인지.
+     */
+    public int reclaimStale(Instant now) {
+        return jdbc.update("""
+                UPDATE migration_reconciliation SET status = 'FAILED', run_token = NULL,
+                       error = '대조 계산이 중단됐습니다(노드 중단) — 다시 시작하세요'
+                 WHERE status = 'RUNNING' AND (heartbeat_at IS NULL OR heartbeat_at < ?)
+                """, Timestamp.from(now.minus(STALE)));
     }
 
     public java.util.Optional<Report> latest(long jobId) {
@@ -130,18 +158,37 @@ public class MigrationReconciliationService {
                 Boolean.TRUE.equals(r.get("explained")), (String) r.get("error")));
     }
 
-    private void runSafely(long jobId) {
+    private void runSafely(long jobId, String token) {
         try {
-            compute(jobId);
+            compute(jobId, token);
+        } catch (Superseded e) {
+            log.info("대조를 다른 실행이 넘겨받았다 — 이 실행은 결과를 쓰지 않는다: job={}", jobId);
         } catch (RuntimeException e) {
             log.warn("대조 리포트 실패: job={}", jobId, e);
-            jdbc.update("UPDATE migration_reconciliation SET status = 'FAILED', error = ? WHERE job_id = ?",
+            jdbc.update("UPDATE migration_reconciliation SET status = 'FAILED', error = ? WHERE job_id = ? AND run_token = ?",
                     String.valueOf(e.getMessage()).substring(0, Math.min(250, String.valueOf(e.getMessage()).length())),
-                    jobId);
+                    jobId, token);
         }
     }
 
-    private void compute(long jobId) {
+    /** 하트비트 — 원장·위키 한 묶음마다. 토큰이 바뀌었으면(넘겨받혔으면) 멈춘다. */
+    private void beat(long jobId, String token) {
+        long nanos = System.nanoTime();
+        if (nanos - lastBeat.get() < BEAT.toNanos()) {
+            return;
+        }
+        lastBeat.set(nanos);
+        int updated = jdbc.update("""
+                UPDATE migration_reconciliation SET heartbeat_at = now()
+                 WHERE job_id = ? AND run_token = ? AND status = 'RUNNING'
+                """, jobId, token);
+        if (updated == 0) {
+            throw new Superseded();
+        }
+    }
+
+    private void compute(long jobId, String token) {
+        lastBeat.set(0);
         MigrationJob job = jobs.findById(jobId).orElseThrow();
         MigrationCounters.Snapshot snapshot = counters.read(jobId);
         long actor = job.getRequestedBy();
@@ -160,11 +207,18 @@ public class MigrationReconciliationService {
         long pageMissing = 0;
         long pageOrphans = 0;
         if (writes) {
-            Iterator<long[]> ledger = keyset(after -> jdbc.query("""
-                    SELECT target_page_id FROM migration_object_map
-                     WHERE last_job_id = ? AND target_page_id IS NOT NULL AND target_page_id > ?
-                     ORDER BY target_page_id LIMIT ?
-                    """, (rs, n) -> new long[]{rs.getLong(1)}, jobId, after, PAGE));
+            // 델타가 휴지통으로 보낸 문서는 위키에 없는 것이 맞다 — 유실로 세지 않는다(Codex 63 P2)
+            Iterator<long[]> ledger = keyset(after -> {
+                beat(jobId, token);
+                return jdbc.query("""
+                    SELECT m.target_page_id FROM migration_object_map m
+                     WHERE m.last_job_id = ? AND m.target_page_id IS NOT NULL AND m.target_page_id > ?
+                       AND NOT EXISTS (SELECT 1 FROM migration_delete_candidate c
+                                        WHERE c.job_id = m.last_job_id AND c.target_page_id = m.target_page_id
+                                          AND c.status = 'TRASHED')
+                     ORDER BY m.target_page_id LIMIT ?
+                    """, (rs, n) -> new long[]{rs.getLong(1)}, jobId, after, PAGE);
+            });
             Iterator<WikiImportApi.ImportedPageRow> wikiRows = mergedPages(actor, spaces);
             long[] l = next(ledger);
             WikiImportApi.ImportedPageRow w = next(wikiRows);
@@ -192,12 +246,17 @@ public class MigrationReconciliationService {
         long blobMissing = 0;
         long bytesMatched = 0;
         if (writes) {
-            Iterator<Object[]> ledger = keyset(after -> jdbc.query("""
-                    SELECT target_attachment_id, transferred_bytes, actual_sha256, filename FROM migration_blob
-                     WHERE job_id = ? AND target_attachment_id IS NOT NULL AND target_attachment_id > ?
-                     ORDER BY target_attachment_id LIMIT ?
+            Iterator<Object[]> ledger = keyset(after -> {
+                beat(jobId, token);
+                return jdbc.query("""
+                    SELECT b.target_attachment_id, b.transferred_bytes, b.actual_sha256, b.filename FROM migration_blob b
+                     WHERE b.job_id = ? AND b.target_attachment_id IS NOT NULL AND b.target_attachment_id > ?
+                       AND NOT EXISTS (SELECT 1 FROM migration_delete_candidate c
+                                        WHERE c.job_id = b.job_id AND c.item_id = b.item_id AND c.status = 'TRASHED')
+                     ORDER BY b.target_attachment_id LIMIT ?
                     """, (rs, n) -> new Object[]{rs.getLong(1), rs.getLong(2), rs.getString(3), rs.getString(4)},
-                    jobId, after, PAGE), row -> (Long) row[0]);
+                    jobId, after, PAGE);
+            }, row -> (Long) row[0]);
             Iterator<WikiImportApi.ImportedAttachmentRow> wikiRows = mergedAttachments(actor, spaces);
             Object[] l = next(ledger);
             WikiImportApi.ImportedAttachmentRow w = next(wikiRows);
@@ -259,11 +318,14 @@ public class MigrationReconciliationService {
             node.put("wiki", row.wiki());
             node.put("gap", row.gap());
         }
-        jdbc.update("""
+        int written = jdbc.update("""
                 UPDATE migration_reconciliation SET status = 'READY', rows_json = ?, gap_count = ?, explained = ?,
-                       generated_at = now(), error = NULL
-                 WHERE job_id = ?
-                """, array.toString(), gapCount, explained, jobId);
+                       generated_at = now(), error = NULL, heartbeat_at = now()
+                 WHERE job_id = ? AND run_token = ?
+                """, array.toString(), gapCount, explained, jobId, token);
+        if (written == 0) {
+            throw new Superseded();
+        }
         log.info("대조 리포트: job={} 문서 일치 {} 유실 {} 고아 {} · 첨부 일치 {} 불일치 {}", jobId, pageMatched, pageMissing,
                 pageOrphans, blobMatched, blobMissing);
     }
@@ -397,6 +459,13 @@ public class MigrationReconciliationService {
 
     private static <T> T next(Iterator<T> iterator) {
         return iterator.hasNext() ? iterator.next() : null;
+    }
+
+    /** 다른 실행이 넘겨받았다 — 조용히 멈춘다. */
+    private static final class Superseded extends RuntimeException {
+        private Superseded() {
+            super(null, null, false, false);
+        }
     }
 
     @PreDestroy

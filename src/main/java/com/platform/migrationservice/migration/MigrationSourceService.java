@@ -192,12 +192,26 @@ public class MigrationSourceService {
         return new MigrationArchiveListResponse(true, paths.relativize(dir), entries, truncated);
     }
 
+    /** 노션 내보내기 S3 원본 거부 문구 — 프리플라이트와 잡 생성이 같은 말을 한다. */
+    public static final String NOTION_S3_UNSUPPORTED =
+            "노션 내보내기의 S3 원본은 아직 지원하지 않습니다 — 서버 경로(마운트)에 내보내기 파일을 두고 지정하세요";
+
+    static boolean hasS3Part(MigrationLocationRequest location) {
+        return location.parts() != null && location.parts().stream()
+                .anyMatch(part -> part.uri() != null && !part.uri().isBlank());
+    }
+
     private SourceFingerprint archive(MigrationProvider provider, MigrationLocationRequest location, List<Check> checks) {
         if (location == null) {
             checks.add(new Check("SOURCE_MISSING", Level.BLOCK, "원본 아카이브 위치(서버 경로 또는 S3 URI)가 필요합니다"));
             return null;
         }
-        if (location.kind() == MigrationLocationRequest.Kind.S3) {
+        if (location.kind() == MigrationLocationRequest.Kind.S3 || hasS3Part(location)) {
+            if (provider == MigrationProvider.NOTION_EXPORT) {
+                // 노션 내보내기 S3 읽기는 아직 없다(BE3 Range 리더 병합 뒤) — 만들고 시작해도 실행마다 영구 실패하므로 여기서 막는다
+                checks.add(new Check("SOURCE_UNSUPPORTED", Level.BLOCK, NOTION_S3_UNSUPPORTED));
+                return null;
+            }
             if (location.credentials() != null) {
                 requireSecretKey(checks);
             }

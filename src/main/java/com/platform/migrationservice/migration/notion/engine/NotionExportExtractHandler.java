@@ -56,7 +56,12 @@ public class NotionExportExtractHandler implements MigrationStageHandler {
 
     @Override
     public MigrationStageOutcome handle(MigrationStageWork work) {
-        NotionExportSessions.Session session = support.sessions().session(work.jobId(), support.source(work));
+        try (NotionExportSessions.Lease lease = support.sessions().lease(work.jobId(), support.source(work))) {
+            return handle(work, lease.session());
+        }
+    }
+
+    private MigrationStageOutcome handle(MigrationStageWork work, NotionExportSessions.Session session) {
         ZipEntryLocator locator;
         try {
             locator = ZipEntryLocator.parse(work.payloadRef());
@@ -87,10 +92,11 @@ public class NotionExportExtractHandler implements MigrationStageHandler {
         snapshot.put("kind", NotionStageSupport.EXPORT_PAGE);
         snapshot.put("path", path);
         snapshot.put("html", text);
-        support.writeJson(work.itemId(), MigrationPayloadKind.SNAPSHOT, snapshot);
+        support.writeJson(work, MigrationPayloadKind.SNAPSHOT, snapshot);
 
         List<MigrationStageIssue> issues = new ArrayList<>();
         List<DiscoveredBlob> blobs = new ArrayList<>();
+        java.util.Set<String> names = new java.util.HashSet<>();
         NotionHtmlPage page;
         try {
             page = NotionHtmlPage.parse(new ByteArrayInputStream(html), path, Long.MAX_VALUE);
@@ -110,7 +116,8 @@ public class NotionExportExtractHandler implements MigrationStageHandler {
             locatorJson.put("key", key);
             locatorJson.put("path", asset.path());
             locatorJson.put("locator", entry.get().toLocatorString());
-            String filename = NotionExportPaths.fileName(asset.path());
+            String filename = NotionBlobLedger.uniqueName(names, NotionExportPaths.fileName(asset.path()),
+                    NotionExportDiscoverySource.sha256(asset.path()).substring(0, 8));
             blobs.add(new DiscoveredBlob(work.externalObjectId(), key, locatorJson.toString(), filename,
                     NotionBlobLedger.guessMediaType(filename), entry.get().size(), null,
                     "export:" + Long.toHexString(entry.get().crc32())));

@@ -50,6 +50,9 @@ public class MigrationPayloadStore {
     /** 앞 단계가 남겼어야 할 산출물이 없다. 재시도해도 나아지지 않으므로 비재시도 실패다. */
     public static final String PAYLOAD_MISSING = "MIGRATION_PAYLOAD_MISSING";
 
+    /** 잡 산출물 정리 한 묶음. */
+    static final int PURGE_BATCH = 1_000;
+
     /** DONE 때 지우는 종류. MARKDOWN은 링크 정리가 끝날 때까지 남긴다. */
     public static final List<MigrationPayloadKind> TRANSIENT = List.of(MigrationPayloadKind.SNAPSHOT,
             MigrationPayloadKind.IR, MigrationPayloadKind.HISTORY, MigrationPayloadKind.COMMENTS,
@@ -68,10 +71,18 @@ public class MigrationPayloadStore {
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void write(long itemId, MigrationPayloadKind kind, String body) {
+        write(jobOf(itemId), itemId, kind, body);
+    }
+
+    /**
+     * 잡을 아는 호출자(단계 handler)는 이쪽 — 항목의 잡을 원장에서 다시 찾지 않는다. 파티션 원장에서 id만으로 찾으면
+     * 모든 잡 파티션의 id 인덱스를 훑는다(Codex 60 P2).
+     */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void write(long jobId, long itemId, MigrationPayloadKind kind, String body) {
         if (body == null) {
             throw new IllegalArgumentException("body is required");
         }
-        long jobId = jobOf(itemId);
         String ref = refFor(jobId, itemId, kind);
         long size = writeFile(ref, body);
         String checksum = MigrationPayload.sha256(body);
@@ -111,11 +122,28 @@ public class MigrationPayloadStore {
 
     /** 잡의 산출물 전부(MARKDOWN 포함)를 지운다. 지운 행 수. */
     public int purgeJob(long jobId) {
-        List<String> refs = jdbc.queryForList(
-                "SELECT storage_ref FROM migration_payload WHERE job_id = ? AND storage_ref IS NOT NULL",
-                String.class, jobId);
-        refs.forEach(this::deleteFile);
-        int rows = jdbc.update("DELETE FROM migration_payload WHERE job_id = ?", jobId);
+        // 묶음마다 DELETE … RETURNING — 잡의 ref 전체를 힙에 올리지 않고(300만 문서 × 여러 종류), 한 트랜잭션이 수백만
+        // 행을 잠그지도 않는다(Codex 64 #8). 파일은 DB 행이 지워진 뒤 지운다(행 없는 파일은 아래 디렉터리 정리가 치운다).
+        int rows = 0;
+        while (true) {
+            List<String> refs = jdbc.queryForList("""
+                    DELETE FROM migration_payload WHERE id IN (
+                        SELECT id FROM migration_payload WHERE job_id = ? LIMIT ?)
+                    RETURNING storage_ref
+                    """, String.class, jobId, PURGE_BATCH);
+            if (refs.isEmpty()) {
+                break;
+            }
+            rows += refs.size();
+            for (String ref : refs) {
+                if (ref != null) {
+                    deleteFile(ref);
+                }
+            }
+            if (refs.size() < PURGE_BATCH) {
+                break;
+            }
+        }
         try {
             deleteTree(staging.dir().resolve("payloads").resolve(String.valueOf(jobId)));
         } catch (IOException e) {
@@ -216,15 +244,28 @@ public class MigrationPayloadStore {
         }
     }
 
+    /** 남은 파일·디렉터리를 깊이 우선으로 지운다 — 경로 목록을 모아 정렬하지 않는다(상수 메모리). */
     private static void deleteTree(Path root) throws IOException {
         if (!Files.exists(root)) {
             return;
         }
-        try (var walk = Files.walk(root)) {
-            for (Path path : walk.sorted(java.util.Comparator.reverseOrder()).toList()) {
-                Files.deleteIfExists(path);
+        Files.walkFileTree(root, new java.nio.file.SimpleFileVisitor<>() {
+            @Override
+            public java.nio.file.FileVisitResult visitFile(Path file, java.nio.file.attribute.BasicFileAttributes attrs)
+                    throws IOException {
+                Files.deleteIfExists(file);
+                return java.nio.file.FileVisitResult.CONTINUE;
             }
-        }
+
+            @Override
+            public java.nio.file.FileVisitResult postVisitDirectory(Path dir, IOException exception) throws IOException {
+                if (exception != null) {
+                    throw exception;
+                }
+                Files.deleteIfExists(dir);
+                return java.nio.file.FileVisitResult.CONTINUE;
+            }
+        });
     }
 
     /** createdAt은 이 산출물을 만든 시각이다 — IR의 source.capturedAt이 그대로 받는다. */

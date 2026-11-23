@@ -139,6 +139,40 @@ class NotionApiClientTest {
     }
 
     @Test
+    void 상태_503은_속도_제한으로_다뤄_Retry_After를_따르고_예산에_알린다() {
+        // Codex 65 P1 — 503을 UNAVAILABLE(시도 횟수 소모)로 두면 노션이 바쁠 때 문서가 데드레터로 간다
+        seedPage();
+        server.inject(503, 120, 1);
+        RecordingSleeper sleeper = new RecordingSleeper();
+        RecordingBudget budget = new RecordingBudget();
+        NotionApiClient client = new NotionApiClient(settings(2.5, 3), budget, JSON, sleeper);
+
+        assertThatThrownBy(() -> client.retrievePage(PAGE))
+                .isInstanceOfSatisfying(NotionApiException.class, error -> {
+                    assertThat(error.kind()).isEqualTo(NotionApiException.Kind.THROTTLED);
+                    assertThat(error.status()).isEqualTo(503);
+                    assertThat(error.retryAfter()).isEqualTo(Duration.ofSeconds(120));
+                });
+        assertThat(budget.throttles).containsExactly(Duration.ofSeconds(120));
+
+        server.inject(503, 1, 1);
+        assertThat(client.retrievePage(PAGE).path("id").asText()).isEqualTo(PAGE);
+        assertThat(sleeper.sleeps).containsExactly(Duration.ofSeconds(1));
+    }
+
+    @Test
+    void 이름_없는_파일은_URL_경로나_위치에서_고유한_이름을_얻는다() {
+        assertThat(NotionFileLocator.fileNameFromUrl(
+                "https://prod-files-secure.s3.us-west-2.amazonaws.com/ws/abc/%EB%8F%84%EC%8B%9D.png?X-Amz-Signature=x"))
+                .isEqualTo("도식.png");
+        assertThat(NotionFileLocator.fileNameFromUrl("not a url ::")).isEmpty();
+        NotionFileLocator block = new NotionFileLocator(PAGE, "12345678-90ab-4cde-8f01-234567890abc", null, 0, null);
+        NotionFileLocator property = new NotionFileLocator(PAGE, null, "a%3Bb", 2, null);
+        assertThat(block.fallbackName()).isEqualTo("file-1234567890ab");
+        assertThat(property.fallbackName()).isEqualTo("file-a3Bb-2");
+    }
+
+    @Test
     void 차단_사유는_재시도하지_않고_404_401은_종류를_나눈다() {
         seedPage();
         server.inject(429, -2, 1);

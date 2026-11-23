@@ -15,7 +15,8 @@ public final class TestLedger {
 
     public static void reset(JdbcTemplate jdbc) {
         List<Long> jobIds = jdbc.queryForList("SELECT id FROM migration_job", Long.class);
-        jdbc.execute("TRUNCATE migration_job, migration_object_map, migration_node, migration_source_throttle "
+        jdbc.execute("TRUNCATE migration_job, migration_object_map, migration_node, migration_source_throttle, "
+                + "migration_payload_usage "
                 + "CASCADE");
         for (Long jobId : jobIds) {
             jdbc.queryForObject("SELECT migration_drop_job_partitions(?)::text", String.class, jobId);

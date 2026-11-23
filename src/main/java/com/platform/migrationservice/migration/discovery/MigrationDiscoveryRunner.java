@@ -98,6 +98,23 @@ public class MigrationDiscoveryRunner {
         return MigrationDiscoveryState.RUNNING;
     }
 
+    /**
+     * 델타 발견 점유만 — <b>호출자의 트랜잭션 안에서</b>(재오픈과 함께 커밋되도록). 점유는 discovery_state RUNNING + lease라,
+     * 커밋 뒤 {@link #launchClaimed} 전에 죽어도 lease가 끝나면 정비 루프가 넘겨받는다.
+     */
+    public boolean claimDelta(long jobId, long runId, Instant now) {
+        return begin(jobId, now, runId);
+    }
+
+    /** {@link #claimDelta}로 점유한 발견을 돌린다(커밋 뒤). */
+    public void launchClaimed(long jobId, Instant now, boolean synchronous) {
+        if (synchronous) {
+            run(jobId, now, true);
+            return;
+        }
+        executor.execute(() -> runSafely(jobId, now, false));
+    }
+
     /** 델타 발견을 지금 스레드에서(테스트·도구). */
     public Tally runDeltaNow(long jobId, long runId, Instant now) {
         if (!begin(jobId, now, runId)) {

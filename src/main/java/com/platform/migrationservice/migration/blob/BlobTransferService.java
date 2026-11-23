@@ -115,6 +115,13 @@ public class BlobTransferService {
     public Staged stage(long jobId, long blobId, BlobSource source, Long declaredSize) {
         BlobLedger.BlobRow row = ledger.find(jobId, blobId)
                 .orElseThrow(() -> MigrationStageException.permanent(SOURCE_GONE));
+        return stage(row, source, declaredSize);
+    }
+
+    /** 이미 읽은 원장 행으로(Codex 64 #14 — 첨부마다 같은 행을 다시 찾지 않는다). */
+    public Staged stage(BlobLedger.BlobRow row, BlobSource source, Long declaredSize) {
+        long jobId = row.jobId();
+        long blobId = row.id();
         if (declaredSize != null && declaredSize > maxAttachmentBytes) {
             throw MigrationStageException.permanent(TOO_LARGE);
         }
@@ -201,6 +208,14 @@ public class BlobTransferService {
                            Staged staged, BlobSource original, boolean deferIndexing) {
         BlobLedger.BlobRow row = ledger.find(jobId, blobId)
                 .orElseThrow(() -> MigrationStageException.permanent(SOURCE_GONE));
+        return upload(row, actorId, pageId, importKey, filename, staged, original, deferIndexing);
+    }
+
+    /** 이미 읽은 원장 행으로(같은 단계 안에서 막 읽은 행 — 확정 여부·세션 시도 수만 본다). */
+    public Uploaded upload(BlobLedger.BlobRow row, long actorId, long pageId, String importKey, String filename,
+                           Staged staged, BlobSource original, boolean deferIndexing) {
+        long jobId = row.jobId();
+        long blobId = row.id();
         if (row.completed()) {
             return new Uploaded(row.targetAttachmentId(), row.inlineUrl(), row.downloadUrl(), row.outcome(),
                     row.transferredBytes(), row.actualSha256());

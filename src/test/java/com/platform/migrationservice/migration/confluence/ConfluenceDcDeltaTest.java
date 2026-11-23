@@ -20,6 +20,7 @@ import com.platform.migrationservice.support.TestLedger;
 import com.platform.migrationservice.wiki.FakeWikiImportServer;
 import com.platform.migrationservice.wiki.WikiImportTestSupport;
 import com.platform.migrationservice.wiki.WikiUploadClient;
+import com.platform.migrationservice.migration.verify.MigrationReconciliationService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -57,6 +58,7 @@ class ConfluenceDcDeltaTest extends WikiImportTestSupport {
     @Autowired FakePermissionClient permissions;
     @Autowired FakeMigrationPrincipalResolver principals;
     @Autowired WikiUploadClient uploads;
+    @Autowired MigrationReconciliationService reconciliation;
 
     private FakeConfluenceDcServer dc;
     private long spaceId;
@@ -137,6 +139,60 @@ class ConfluenceDcDeltaTest extends WikiImportTestSupport {
         assertThat(delta.candidates(ADMIN, job.getId(), null, 100).items()).singleElement()
                 .satisfies(c -> assertThat(c.status()).isEqualTo("RESTORED"));
         assertThat(wiki.page(trashed.id).trashed).isFalse();
+    }
+
+    @Test
+    void 전체_승인은_대량_가드를_먼저_세고_멈춘_APPROVED도_이어_보내며_대조는_휴지통_문서를_유실로_세지_않는다() {
+        MigrationJob job = full("TRASH");
+        for (int index = 90; index < 95; index++) {
+            dc.removePage(String.valueOf(1000000 + index));
+        }
+        deltaRun(job);
+        deltaRun(job);
+        assertThat(delta.candidates(ADMIN, job.getId(), null, 100).items()).hasSize(5);
+
+        // 문서 100건의 2% = 2건 — 5건 전체 승인은 확인 없이는 막힌다(아무것도 보내지 않는다)
+        assertThatThrownBy(() -> delta.approve(ADMIN, job.getId(), null, true, false))
+                .hasMessageContaining("대량 삭제");
+        assertThat(wiki.pages().stream().filter(page -> page.trashed).count()).isZero();
+
+        // 예전 버전이 APPROVED를 먼저 써 두고 휴지통 호출 전에 죽은 후보 — 다시 승인하면 마무리된다(Codex 63 P2)
+        long stuck = delta.candidates(ADMIN, job.getId(), null, 100).items().get(0).id();
+        jdbc.update("UPDATE migration_delete_candidate SET status = 'APPROVED' WHERE job_id = ? AND item_id = ?",
+                job.getId(), stuck);
+        MigrationDeltaService.Approval approval = delta.approve(ADMIN, job.getId(), null, true, true);
+        assertThat(approval.trashed()).isEqualTo(5);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM migration_delete_candidate WHERE job_id = ? "
+                + "AND status = 'TRASHED'", Long.class, job.getId())).isEqualTo(5);
+
+        // 대조: 휴지통으로 보낸 5건은 위키에 없는 것이 맞다
+        MigrationReconciliationService.Report report = reconciliation.runNow(job.getId());
+        assertThat(report.gapCount()).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM migration_issue WHERE job_id = ? AND code = ?",
+                Long.class, job.getId(), MigrationReconciliationService.GAP)).isZero();
+    }
+
+    @Test
+    void 하트비트가_끊긴_대조는_정비_루프가_실패로_돌리고_다시_시작하면_넘겨받는다() {
+        MigrationJob job = full("REPORT");
+        jdbc.update("""
+                INSERT INTO migration_reconciliation (job_id, status, started_at, run_token, heartbeat_at)
+                VALUES (?, 'RUNNING', now() - interval '1 hour', 'dead-node', now() - interval '1 hour')
+                """, job.getId());
+
+        // 도는 중(하트비트 최근)이면 넘겨받지 않는다
+        jdbc.update("UPDATE migration_reconciliation SET heartbeat_at = now() WHERE job_id = ?", job.getId());
+        assertThat(reconciliation.reclaimStale(java.time.Instant.now())).isZero();
+
+        jdbc.update("UPDATE migration_reconciliation SET heartbeat_at = now() - interval '1 hour' WHERE job_id = ?",
+                job.getId());
+        assertThat(reconciliation.reclaimStale(java.time.Instant.now())).isEqualTo(1);
+        assertThat(reconciliation.latest(job.getId()).orElseThrow().status()).isEqualTo("FAILED");
+
+        assertThat(reconciliation.runNow(job.getId()).status()).isEqualTo("READY");
+        // 끊긴 실행이 뒤늦게 결과를 쓰려 해도 토큰이 달라 0행이다
+        assertThat(jdbc.update("UPDATE migration_reconciliation SET status = 'FAILED' WHERE job_id = ? "
+                + "AND run_token = 'dead-node'", job.getId())).isZero();
     }
 
     private MigrationJob full(String propagateDeletes) {

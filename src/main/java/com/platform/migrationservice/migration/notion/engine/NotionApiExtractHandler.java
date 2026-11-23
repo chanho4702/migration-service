@@ -107,13 +107,16 @@ public class NotionApiExtractHandler implements MigrationStageHandler {
             write(work, state.done(), state, snapshot.snapshot());
         }
         List<DiscoveredBlob> blobs = new ArrayList<>();
+        java.util.Set<String> names = new java.util.HashSet<>();
         for (NotionFileLocator file : snapshot.fileLocators()) {
             String key = file.toLocatorString();
             ObjectNode locator = support.object();
             locator.put("kind", NotionBlobSourceOpeners.FILE);
             locator.put("key", key);
             locator.put("locator", key);
-            String filename = file.name() == null || file.name().isBlank() ? "file" : file.name();
+            String filename = NotionBlobLedger.uniqueName(names,
+                    file.name() == null || file.name().isBlank() ? file.fallbackName() : file.name(),
+                    file.fallbackName().substring("file-".length()));
             blobs.add(new DiscoveredBlob(work.externalObjectId(), key, locator.toString(), filename,
                     NotionBlobLedger.guessMediaType(filename), null, null, work.sourceVersion()));
         }
@@ -127,7 +130,7 @@ public class NotionApiExtractHandler implements MigrationStageHandler {
         payload.put("complete", complete);
         payload.set("crawl", support.objectMapper().valueToTree(state));
         payload.set("snapshot", snapshot);
-        support.writeJson(work.itemId(), MigrationPayloadKind.SNAPSHOT, payload);
+        support.writeJson(work, MigrationPayloadKind.SNAPSHOT, payload);
     }
 
     private MigrationStageOutcome database(MigrationStageWork work, NotionApiClient client, String databaseId) {
@@ -159,7 +162,7 @@ public class NotionApiExtractHandler implements MigrationStageHandler {
                 issues.add(MigrationStageIssue.warning(NotionIssues.DATA_SOURCE_TRUNCATED, "data_source:" + sourceId));
             }
         }
-        support.writeJson(work.itemId(), MigrationPayloadKind.SNAPSHOT, payload);
+        support.writeJson(work, MigrationPayloadKind.SNAPSHOT, payload);
         return MigrationStageOutcome.ok(issues);
     }
 }

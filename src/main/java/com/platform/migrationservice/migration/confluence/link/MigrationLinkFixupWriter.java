@@ -59,13 +59,22 @@ public class MigrationLinkFixupWriter {
         }
         List<MigrationStageIssue> reported =
                 new ArrayList<>(ambiguousWikiLinks(before, context));
-        if (!before.contains(DcPageReference.TEMP_SCHEME)) {
+        boolean dc = before.contains(DcPageReference.TEMP_SCHEME);
+        boolean notion = before.contains(com.platform.migrationservice.migration.notion.NotionPageReference.TEMP_SCHEME);
+        if (!dc && !notion) {
             // 임시 링크가 없는 문서는 더 볼 것이 없다. 대부분의 문서가 여기서 걸러진다.
             recordIssues(job, mapping, reported);
             return false;
         }
-        MigrationLinkRewriter.Result result = rewriter.rewriteTempLinks(before, context);
+        MigrationLinkRewriter.Result result = dc ? rewriter.rewriteTempLinks(before, context)
+                : new MigrationLinkRewriter.Result(before, List.of());
         reported.addAll(result.issues());
+        if (notion) {
+            // 노션 임시 링크 — 같은 마무리 규칙(못 찾으면 원본 노션 URL + LINK_UNRESOLVED)
+            MigrationLinkRewriter.Result notionResult = rewriter.rewriteNotionLinks(result.markdown(), context);
+            reported.addAll(notionResult.issues());
+            result = new MigrationLinkRewriter.Result(notionResult.markdown(), result.issues());
+        }
         recordIssues(job, mapping, reported);
         if (result.markdown().equals(before)) {
             return false;
@@ -85,7 +94,7 @@ public class MigrationLinkFixupWriter {
         }
         items.findByJobIdAndSourceKey(mapping.getLastJobId(),
                         MigrationItem.sourceKeyFor(mapping.getExternalObjectId()))
-                .ifPresent(item -> payloads.write(item.getId(), MigrationPayloadKind.MARKDOWN, markdown));
+                .ifPresent(item -> payloads.write(item.getJobId(), item.getId(), MigrationPayloadKind.MARKDOWN, markdown));
     }
 
     /**

@@ -64,29 +64,35 @@ public class BlobTransferPort {
 
     /** 원본을 읽어 지문(·스풀)을 남긴다. */
     public BlobTransferService.Staged stage(long jobId, long blobId) {
-        return isolated(jobId, blobId, () -> {
-            BlobLedger.BlobRow row = row(jobId, blobId);
-            return transfer.stage(jobId, blobId, open(row), row.declaredSize());
-        });
+        return stage(row(jobId, blobId));
+    }
+
+    /** 호출자가 이미 읽은 행으로 — 원장을 다시 찾지 않는다(Codex 64 #14). 예상 밖 예외는 이 첨부 단위로 가둔다. */
+    public BlobTransferService.Staged stage(BlobLedger.BlobRow row) {
+        return isolated(row.jobId(), row.id(), () -> transfer.stage(row, open(row), row.declaredSize()));
     }
 
     /** 문서에 첨부를 확정한다. 아직 스테이징하지 않았거나 스풀이 사라졌으면 먼저 스테이징한다. */
     public BlobTransferService.Uploaded upload(long jobId, long blobId, long actorId, long pageId, String importKey,
                                                boolean deferIndexing) {
-        return isolated(jobId, blobId, () -> doUpload(jobId, blobId, actorId, pageId, importKey, deferIndexing));
+        return upload(row(jobId, blobId), actorId, pageId, importKey, deferIndexing);
     }
 
-    private BlobTransferService.Uploaded doUpload(long jobId, long blobId, long actorId, long pageId, String importKey,
+    /** 호출자가 이미 읽은 행으로. 스테이징 뒤 확정까지 같은 행을 넘긴다(행 조회 1회). */
+    public BlobTransferService.Uploaded upload(BlobLedger.BlobRow row, long actorId, long pageId, String importKey,
+                                               boolean deferIndexing) {
+        return isolated(row.jobId(), row.id(), () -> doUpload(row, actorId, pageId, importKey, deferIndexing));
+    }
+
+    private BlobTransferService.Uploaded doUpload(BlobLedger.BlobRow row, long actorId, long pageId, String importKey,
                                                   boolean deferIndexing) {
-        BlobLedger.BlobRow row = row(jobId, blobId);
         if (row.completed()) {
             return new BlobTransferService.Uploaded(row.targetAttachmentId(), row.inlineUrl(), row.downloadUrl(),
                     row.outcome(), row.transferredBytes(), row.actualSha256());
         }
         BlobSource source = open(row);
-        BlobTransferService.Staged staged = transfer.stage(jobId, blobId, source, row.declaredSize());
-        return transfer.upload(jobId, blobId, actorId, pageId, importKey, row.filename(), staged, source,
-                deferIndexing);
+        BlobTransferService.Staged staged = transfer.stage(row, source, row.declaredSize());
+        return transfer.upload(row, actorId, pageId, importKey, row.filename(), staged, source, deferIndexing);
     }
 
     /** stage + upload 한 번에. */

@@ -122,6 +122,9 @@ public class MigrationDeltaService implements DeltaScanListener {
                 && sources.findById(jobId).map(MigrationSource::getAuthToken).orElse(null) == null) {
             throw new ConflictException("원본 자격증명을 파기한 작업입니다 — 먼저 원본 자격증명을 다시 넣으세요");
         }
+        // 재오픈·실행 행·발견 점유(RUNNING + lease)를 한 트랜잭션으로(Codex 63) — 커밋 뒤 실행기 제출 전에 죽어도
+        // 발견은 RUNNING·lease로 남아 정비 루프(resumeExpired)가 lease 만료 뒤 넘겨받는다. 예전에는 재오픈만 커밋된 채
+        // 발견 상태가 이전 값으로 남아 잡이 조기 마감되거나 RUNNING에 묶였다.
         Long runId = tx.execute(status -> {
             MigrationJob locked = jobs.findByIdForUpdate(jobId).orElseThrow();
             if (!locked.getStatus().isTerminal() || locked.getStatus() == MigrationJobStatus.CANCELLED) {
@@ -129,13 +132,13 @@ public class MigrationDeltaService implements DeltaScanListener {
             }
             locked.reopen();
             jobs.saveAndFlush(locked);
-            return insertRun(jobId, "DELTA", now);
+            long id = insertRun(jobId, "DELTA", now);
+            if (!discovery.claimDelta(jobId, id, now)) {
+                throw new ConflictException("이 작업의 원본 발견이 이미 진행 중입니다");
+            }
+            return id;
         });
-        if (synchronous) {
-            discovery.runDeltaNow(jobId, runId, now);
-        } else {
-            discovery.requestDelta(jobId, runId, now);
-        }
+        discovery.launchClaimed(jobId, now, synchronous);
         return runs(userId, jobId).stream().filter(r -> r.id() == runId).findFirst().orElseThrow();
     }
 
@@ -156,62 +159,97 @@ public class MigrationDeltaService implements DeltaScanListener {
 
     // -- 삭제 감지 -------------------------------------------------------------
 
+    /** 삭제 감지 한 묶음 크기 — 수백만 문서 잡에서도 힙·트랜잭션이 이 크기로 묶인다(Codex 64 #7). */
+    static final int CHUNK = 1_000;
+
     @Override
     public void scanned(long jobId, long runId, Instant now, long touched) {
-        tx.executeWithoutResult(status -> {
-            // 이번 실행에서 본 것은 0, 못 본 것은 +1 (이미 끝난 결말 — 처리 중인 것은 세지 않는다).
-            jdbc.update("""
+        // 이번 실행에서 본 것은 0, 못 본 것은 +1 (이미 끝난 결말 — 처리 중인 것은 세지 않는다).
+        // id 구간으로 잘라 짧은 트랜잭션 여러 개로 — 한 문장으로 수백만 행을 고치면 잠금·WAL이 한 트랜잭션에 몰린다.
+        Long maxId = jdbc.queryForObject("SELECT max(id) FROM migration_item WHERE job_id = ?", Long.class, jobId);
+        long top = maxId == null ? 0 : maxId;
+        for (long from = 0; from < top; from += CHUNK * 10L) {
+            long to = Math.min(top, from + CHUNK * 10L);
+            long lower = from;
+            tx.executeWithoutResult(status -> jdbc.update("""
                     UPDATE migration_item SET missing_streak = CASE WHEN last_seen_run = ? THEN 0 ELSE missing_streak + 1 END
-                     WHERE job_id = ? AND status IN ('COMPLETED', 'SKIPPED', 'DEAD_LETTER')
+                     WHERE job_id = ? AND id > ? AND id <= ? AND status IN ('COMPLETED', 'SKIPPED', 'DEAD_LETTER')
                        AND (last_seen_run IS DISTINCT FROM ? OR missing_streak <> 0)
-                    """, runId, jobId, runId);
-            // 원본에 다시 나타난 후보는 빠진다.
-            jdbc.update("""
-                    DELETE FROM migration_delete_candidate c USING migration_item i
-                     WHERE c.job_id = ? AND i.job_id = c.job_id AND i.id = c.item_id AND i.last_seen_run = ?
-                       AND c.status = 'PENDING'
-                    """, jobId, runId);
-        });
+                    """, runId, jobId, lower, to, runId));
+        }
+        // 원본에 다시 나타난 후보는 빠진다(집합 연산 한 번 — 후보 수만큼).
+        tx.executeWithoutResult(status -> jdbc.update("""
+                DELETE FROM migration_delete_candidate c USING migration_item i
+                 WHERE c.job_id = ? AND i.job_id = c.job_id AND i.id = c.item_id AND i.last_seen_run = ?
+                   AND c.status = 'PENDING'
+                """, jobId, runId));
         MigrationJob job = jobs.findById(jobId).orElseThrow();
-        // 2회 연속 못 본 이관 문서 → 후보(이미 후보·복원 존중 행은 건너뛴다).
-        List<Map<String, Object>> fresh = jdbc.queryForList("""
-                SELECT i.id, i.external_object_id, i.target_page_id FROM migration_item i
-                 WHERE i.job_id = ? AND i.missing_streak >= ? AND i.status = 'COMPLETED' AND i.target_page_id IS NOT NULL
-                   AND NOT EXISTS (SELECT 1 FROM migration_delete_candidate c WHERE c.job_id = i.job_id AND c.item_id = i.id)
-                 ORDER BY i.id
-                """, jobId, STREAK);
-        for (Map<String, Object> row : fresh) {
-            String external = (String) row.get("external_object_id");
-            jdbc.update("""
+        // 2회 연속 못 본 이관 문서 → 후보. 키셋 묶음으로 넣는다 — 목록 전체를 힙에 올리지 않는다.
+        long after = 0;
+        while (true) {
+            List<Map<String, Object>> fresh = jdbc.queryForList("""
+                    SELECT i.id, i.external_object_id, i.target_page_id FROM migration_item i
+                     WHERE i.job_id = ? AND i.status = 'COMPLETED' AND i.missing_streak >= ? AND i.id > ?
+                       AND i.target_page_id IS NOT NULL
+                       AND NOT EXISTS (SELECT 1 FROM migration_delete_candidate c WHERE c.job_id = i.job_id AND c.item_id = i.id)
+                     ORDER BY i.id LIMIT ?
+                    """, jobId, STREAK, after, CHUNK);
+            if (fresh.isEmpty()) {
+                break;
+            }
+            List<Object[]> rows = new ArrayList<>(fresh.size());
+            for (Map<String, Object> row : fresh) {
+                String external = (String) row.get("external_object_id");
+                rows.add(new Object[]{jobId, row.get("id"), external, row.get("target_page_id"),
+                        ImportKeys.page(job.getProvider(), job.getSourceInstanceId(), external), Timestamp.from(now)});
+            }
+            tx.executeWithoutResult(status -> jdbc.batchUpdate("""
                     INSERT INTO migration_delete_candidate (job_id, item_id, external_object_id, target_page_id, import_key,
                                                             status, detected_at)
                     VALUES (?, ?, ?, ?, ?, 'PENDING', ?) ON CONFLICT DO NOTHING
-                    """, jobId, row.get("id"), external, row.get("target_page_id"),
-                    ImportKeys.page(job.getProvider(), job.getSourceInstanceId(), external), Timestamp.from(now));
-            issues.record(jobId, ((Number) row.get("id")).longValue(), MigrationIssueSeverity.WARNING, SOURCE_DELETED,
-                    "page:" + external);
+                    """, rows));
+            for (Map<String, Object> row : fresh) {
+                issues.record(jobId, ((Number) row.get("id")).longValue(), MigrationIssueSeverity.WARNING,
+                        SOURCE_DELETED, "page:" + row.get("external_object_id"));
+            }
+            after = ((Number) fresh.get(fresh.size() - 1).get("id")).longValue();
         }
-        // 휴지통으로 보낸 뒤 사람이 되살린 문서 — 복원을 존중한다(E-2.13).
-        List<Map<String, Object>> trashed = jdbc.queryForList(
-                "SELECT item_id, target_page_id FROM migration_delete_candidate WHERE job_id = ? AND status = 'TRASHED'",
-                jobId);
-        for (Map<String, Object> row : trashed) {
-            Long pageId = (Long) row.get("target_page_id");
-            if (pageId != null) {
-                existence.forget(pageId);
-                if (existence.exists(job.getRequestedBy(), pageId)) {
-                    jdbc.update("""
-                            UPDATE migration_delete_candidate SET status = 'RESTORED', decided_at = ?,
-                                   note = '사람이 휴지통에서 복원 — 다시 보내지 않는다'
-                             WHERE job_id = ? AND item_id = ?
-                            """, Timestamp.from(now), jobId, row.get("item_id"));
+        // 휴지통으로 보낸 뒤 사람이 되살린 문서 — 복원을 존중한다(E-2.13). 존재 확인도 묶음으로(문서마다 왕복하지 않는다).
+        long trashedAfter = 0;
+        while (true) {
+            List<Map<String, Object>> trashed = jdbc.queryForList("""
+                    SELECT item_id, target_page_id FROM migration_delete_candidate
+                     WHERE job_id = ? AND status = 'TRASHED' AND item_id > ? ORDER BY item_id LIMIT ?
+                    """, jobId, trashedAfter, CHUNK);
+            if (trashed.isEmpty()) {
+                break;
+            }
+            List<Long> pageIds = trashed.stream().map(row -> (Long) row.get("target_page_id"))
+                    .filter(java.util.Objects::nonNull).toList();
+            pageIds.forEach(existence::forget);
+            java.util.Set<Long> alive = pageIds.isEmpty() ? java.util.Set.of()
+                    : new java.util.HashSet<>(wiki.pagesExist(job.getRequestedBy(), pageIds, List.of()).existing());
+            List<Object[]> restored = new ArrayList<>();
+            for (Map<String, Object> row : trashed) {
+                Long pageId = (Long) row.get("target_page_id");
+                if (pageId != null && alive.contains(pageId)) {
+                    restored.add(new Object[]{Timestamp.from(now), jobId, row.get("item_id")});
                 }
             }
+            if (!restored.isEmpty()) {
+                jdbc.batchUpdate("""
+                        UPDATE migration_delete_candidate SET status = 'RESTORED', decided_at = ?,
+                               note = '사람이 휴지통에서 복원 — 다시 보내지 않는다'
+                         WHERE job_id = ? AND item_id = ?
+                        """, restored);
+            }
+            trashedAfter = ((Number) trashed.get(trashed.size() - 1).get("item_id")).longValue();
         }
         Long candidates = jdbc.queryForObject(
                 "SELECT count(*) FROM migration_delete_candidate WHERE job_id = ? AND status = 'PENDING'", Long.class,
                 jobId);
         long changed = touched;
+        // (job_id, last_seen_run, id) 인덱스(V10)로 센다 — 파티션 풀스캔이 아니다
         Long seen = jdbc.queryForObject("SELECT count(*) FROM migration_item WHERE job_id = ? AND last_seen_run = ?",
                 Long.class, jobId, runId);
         jdbc.update("UPDATE migration_run SET discovered = ?, changed = ?, deleted_candidates = ? WHERE id = ?",
@@ -237,7 +275,14 @@ public class MigrationDeltaService implements DeltaScanListener {
                 pending > threshold, threshold);
     }
 
-    /** 관리자 승인 → 위키 휴지통(옵션 propagateDeletes=TRASH일 때만). */
+    /**
+     * 관리자 승인 → 위키 휴지통(옵션 propagateDeletes=TRASH일 때만).
+     *
+     * <p>대량 삭제 가드를 <b>먼저</b> 센다(전체 승인이 후보를 힙에 올리기 전에). 처리는 {@value #CHUNK}건 키셋 묶음이다.
+     * 상태는 휴지통 호출이 성공한 뒤에야 TRASHED로 바꾼다 — 예전처럼 APPROVED를 먼저 써 두면 그 사이 프로세스가 죽은
+     * 후보가 영영 남는다(Codex 63). 휴지통 호출은 import key로 멱등이라 다시 승인하면 그대로 마무리된다. 옛 버전이 남긴
+     * APPROVED 행도 대상에 넣는다.</p>
+     */
     public Approval approve(long userId, long jobId, List<Long> ids, boolean all, boolean confirmLargeDelete) {
         MigrationJob job = jobService.requireJobAccess(userId, jobId);
         if (!"TRASH".equals(MigrationJobOptions.parse(job.getOptionsJson()).propagateDeletes())) {
@@ -246,51 +291,69 @@ public class MigrationDeltaService implements DeltaScanListener {
         if (!all && (ids == null || ids.isEmpty())) {
             throw new IllegalArgumentException("승인할 후보(ids) 또는 전체(all)를 지정하세요");
         }
-        List<Map<String, Object>> rows = all
-                ? jdbc.queryForList("""
-                    SELECT item_id, target_page_id, import_key FROM migration_delete_candidate
-                     WHERE job_id = ? AND status = 'PENDING' ORDER BY item_id""", jobId)
-                : jdbc.queryForList("""
-                    SELECT item_id, target_page_id, import_key FROM migration_delete_candidate
-                     WHERE job_id = ? AND status = 'PENDING' AND item_id = ANY(?) ORDER BY item_id""", jobId,
-                    ids.toArray(new Long[0]));
-        if (rows.size() > guardThreshold(jobId) && !confirmLargeDelete) {
-            throw new ConflictException("삭제 후보가 많습니다(" + rows.size() + "건) — 대량 삭제 확인(confirmLargeDelete)이 필요합니다");
+        Long[] selected = all ? null : ids.toArray(new Long[0]);
+        Long count = all
+                ? jdbc.queryForObject("""
+                    SELECT count(*) FROM migration_delete_candidate WHERE job_id = ? AND status IN ('PENDING', 'APPROVED')
+                    """, Long.class, jobId)
+                : jdbc.queryForObject("""
+                    SELECT count(*) FROM migration_delete_candidate
+                     WHERE job_id = ? AND status IN ('PENDING', 'APPROVED') AND item_id = ANY(?)
+                    """, Long.class, jobId, selected);
+        long total = count == null ? 0 : count;
+        if (total > guardThreshold(jobId) && !confirmLargeDelete) {
+            throw new ConflictException("삭제 후보가 많습니다(" + total + "건) — 대량 삭제 확인(confirmLargeDelete)이 필요합니다");
         }
         long trashed = 0;
         long rejected = 0;
-        Instant now = Instant.now();
-        for (Map<String, Object> row : rows) {
-            Long pageId = (Long) row.get("target_page_id");
-            Object itemId = row.get("item_id");
-            jdbc.update("UPDATE migration_delete_candidate SET status = 'APPROVED', decided_at = ? WHERE job_id = ? AND item_id = ?",
-                    Timestamp.from(now), jobId, itemId);
-            try {
-                WikiImportApi.Trashed result = wiki.trashPage(job.getRequestedBy(), pageId, (String) row.get("import_key"),
-                        false);
-                existence.forget(pageId);
-                jdbc.update("""
-                        UPDATE migration_delete_candidate SET status = 'TRASHED', note = ?, decided_at = ?
-                         WHERE job_id = ? AND item_id = ?
-                        """, result.outcome(), Timestamp.from(now), jobId, itemId);
-                trashed++;
-            } catch (MigrationStageException e) {
-                if (WikiImportCodes.UNAVAILABLE.equals(e.getCode()) || e.getKind() == MigrationStageException.Kind.THROTTLED) {
-                    jdbc.update("UPDATE migration_delete_candidate SET status = 'PENDING' WHERE job_id = ? AND item_id = ?",
-                            jobId, itemId);
-                    throw new ServiceUnavailableException("위키에 연결할 수 없습니다 — 남은 후보는 그대로 둡니다");
-                }
-                // 사람이 만든 문서·키 불일치·사람 하위 문서 — 보내지 않고 이슈로 남긴다.
-                jdbc.update("""
-                        UPDATE migration_delete_candidate SET status = 'REJECTED', note = ?, decided_at = ?
-                         WHERE job_id = ? AND item_id = ?
-                        """, e.getCode(), Timestamp.from(now), jobId, itemId);
-                issues.record(jobId, ((Number) itemId).longValue(), MigrationIssueSeverity.WARNING, DELETE_REFUSED,
-                        "page-target:" + pageId);
-                rejected++;
+        long processed = 0;
+        long after = 0;
+        while (true) {
+            List<Map<String, Object>> rows = all
+                    ? jdbc.queryForList("""
+                        SELECT item_id, target_page_id, import_key FROM migration_delete_candidate
+                         WHERE job_id = ? AND status IN ('PENDING', 'APPROVED') AND item_id > ? ORDER BY item_id LIMIT ?""",
+                        jobId, after, CHUNK)
+                    : jdbc.queryForList("""
+                        SELECT item_id, target_page_id, import_key FROM migration_delete_candidate
+                         WHERE job_id = ? AND status IN ('PENDING', 'APPROVED') AND item_id = ANY(?) AND item_id > ?
+                         ORDER BY item_id LIMIT ?""", jobId, selected, after, CHUNK);
+            if (rows.isEmpty()) {
+                break;
             }
+            Instant now = Instant.now();
+            for (Map<String, Object> row : rows) {
+                Long pageId = (Long) row.get("target_page_id");
+                Object itemId = row.get("item_id");
+                processed++;
+                try {
+                    WikiImportApi.Trashed result = wiki.trashPage(job.getRequestedBy(), pageId,
+                            (String) row.get("import_key"), false);
+                    existence.forget(pageId);
+                    jdbc.update("""
+                            UPDATE migration_delete_candidate SET status = 'TRASHED', note = ?, decided_at = ?
+                             WHERE job_id = ? AND item_id = ?
+                            """, result.outcome(), Timestamp.from(now), jobId, itemId);
+                    trashed++;
+                } catch (MigrationStageException e) {
+                    if (WikiImportCodes.UNAVAILABLE.equals(e.getCode())
+                            || e.getKind() == MigrationStageException.Kind.THROTTLED) {
+                        // 후보는 그대로(PENDING/APPROVED) — 다시 승인하면 이어서 보낸다(휴지통 호출은 멱등)
+                        throw new ServiceUnavailableException("위키에 연결할 수 없습니다 — 남은 후보는 그대로 둡니다");
+                    }
+                    // 사람이 만든 문서·키 불일치·사람 하위 문서 — 보내지 않고 이슈로 남긴다.
+                    jdbc.update("""
+                            UPDATE migration_delete_candidate SET status = 'REJECTED', note = ?, decided_at = ?
+                             WHERE job_id = ? AND item_id = ?
+                            """, e.getCode(), Timestamp.from(now), jobId, itemId);
+                    issues.record(jobId, ((Number) itemId).longValue(), MigrationIssueSeverity.WARNING, DELETE_REFUSED,
+                            "page-target:" + pageId);
+                    rejected++;
+                }
+            }
+            after = ((Number) rows.get(rows.size() - 1).get("item_id")).longValue();
         }
-        return new Approval(rows.size(), trashed, rejected);
+        return new Approval(processed, trashed, rejected);
     }
 
     private long pendingCount(long jobId) {

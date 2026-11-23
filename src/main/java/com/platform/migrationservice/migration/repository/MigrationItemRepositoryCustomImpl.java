@@ -16,8 +16,23 @@ class MigrationItemRepositoryCustomImpl implements MigrationItemRepositoryCustom
     private EntityManager em;
 
     @Override
+    public List<MigrationItem> findPage(long jobId, MigrationItemStatus status, MigrationStage stage, String errorCode,
+                                        int offset, int limit) {
+        return query(jobId, 0, status, stage, errorCode).setFirstResult(offset).setMaxResults(limit).getResultList();
+    }
+
+    @Override
     public List<MigrationItem> findKeyset(long jobId, long after, MigrationItemStatus status, MigrationStage stage,
                                           String errorCode, Limit limit) {
+        TypedQuery<MigrationItem> query = query(jobId, after, status, stage, errorCode);
+        if (limit != null && limit.isLimited()) {
+            query.setMaxResults(limit.max());
+        }
+        return query.getResultList();
+    }
+
+    private TypedQuery<MigrationItem> query(long jobId, long after, MigrationItemStatus status, MigrationStage stage,
+                                            String errorCode) {
         StringBuilder jpql = new StringBuilder("select i from MigrationItem i where i.jobId = :jobId and i.id > :after");
         if (status != null) {
             jpql.append(" and i.status = :status");
@@ -40,9 +55,6 @@ class MigrationItemRepositoryCustomImpl implements MigrationItemRepositoryCustom
         if (errorCode != null) {
             query.setParameter("code", errorCode);
         }
-        if (limit != null && limit.isLimited()) {
-            query.setMaxResults(limit.max());
-        }
-        return query.getResultList();
+        return query;
     }
 }

@@ -55,12 +55,27 @@ public class NotionBlobSourceOpeners {
                 return new BlobSource() {
                     @Override
                     public InputStream open(long offset) throws IOException {
-                        NotionArchive archive = sessions.session(context.jobId(), context.source()).archive();
+                        // 스트림이 살아 있는 동안 세션을 빌려 둔다 — 닫힐 때 반납(Codex 63: 쓰는 중인 아카이브 eviction)
+                        NotionExportSessions.Lease lease = sessions.lease(context.jobId(), context.source());
+                        NotionArchive archive = lease.session().archive();
                         InputStream input;
                         try {
-                            input = archive.open(locator);
+                            input = new java.io.FilterInputStream(archive.open(locator)) {
+                                @Override
+                                public void close() throws IOException {
+                                    try {
+                                        super.close();
+                                    } finally {
+                                        lease.close();
+                                    }
+                                }
+                            };
                         } catch (NotionExportException exception) {
+                            lease.close();
                             throw NotionIssues.fromExport(exception);
+                        } catch (IOException | RuntimeException exception) {
+                            lease.close();
+                            throw exception;
                         }
                         long remaining = offset;
                         while (remaining > 0) {

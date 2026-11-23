@@ -54,7 +54,13 @@ public class NotionExportDiscoverySource implements MigrationDiscoverySource {
         if (context.isDone(PAGES)) {
             return;
         }
-        NotionExportSessions.Session session = sessions.session(context.jobId(), context.source());
+        // 빌린 동안은 다른 잡의 세션 정리가 이 아카이브를 닫지 못한다(Codex 63)
+        try (NotionExportSessions.Lease lease = sessions.lease(context.jobId(), context.source())) {
+            discover(context, lease.session());
+        }
+    }
+
+    private void discover(DiscoveryContext context, NotionExportSessions.Session session) {
         long skip = context.cursor(PAGES).map(Long::parseLong).orElse(0L);
         if (skip == 0) {
             context.recordSourceName("노션 내보내기(" + session.summary().pages() + "페이지, 파트 "

@@ -17,6 +17,7 @@ import com.platform.migrationservice.migration.notion.NotionNormalizationResult;
 import com.platform.migrationservice.migration.notion.NotionPageSnapshotNormalizer;
 import com.platform.migrationservice.migration.notion.api.NotionFileLocator;
 import com.platform.migrationservice.migration.notion.export.NotionExportIds;
+import com.platform.migrationservice.migration.notion.export.NotionExportIndex;
 import com.platform.migrationservice.migration.notion.export.NotionExportPageRef;
 import com.platform.migrationservice.migration.notion.export.NotionExportPaths;
 import com.platform.migrationservice.migration.notion.export.ZipEntryLocator;
@@ -98,8 +99,8 @@ public class NotionStageSupport {
         }
     }
 
-    public void writeJson(long itemId, MigrationPayloadKind kind, JsonNode body) {
-        payloads.write(itemId, kind, body.toString());
+    public void writeJson(MigrationStageWork work, MigrationPayloadKind kind, JsonNode body) {
+        payloads.write(work.jobId(), work.itemId(), kind, body.toString());
     }
 
     public ObjectNode object() {
@@ -135,7 +136,7 @@ public class NotionStageSupport {
         } catch (NotionNormalizationException exception) {
             throw new MigrationStageException(NotionIssues.SNAPSHOT_INVALID, false, exception);
         }
-        payloads.write(work.itemId(), MigrationPayloadKind.IR, result.documentIr().toString());
+        payloads.write(work.jobId(), work.itemId(), MigrationPayloadKind.IR, result.documentIr().toString());
         List<MigrationStageIssue> issues = result.issues().stream().map(NotionStageSupport::toStageIssue).toList();
         return new NormalizeResult(result.documentIr(), issues);
     }
@@ -170,8 +171,12 @@ public class NotionStageSupport {
     private NotionExportLinkResolver linkResolver(MigrationStageWork work) {
         NotionExportLinkResolver byName = path -> NotionExportIds.fromName(NotionExportPaths.fileName(path));
         try {
-            NotionExportLinkResolver byIndex = NotionExportLinkResolver.of(
-                    sessions.session(work.jobId(), source(work)).index());
+            NotionExportIndex index;
+            // 색인은 원장(JDBC) 리더라 세션을 반납한 뒤에도 쓸 수 있다 — 아카이브 핸들만 세션에 매여 있다
+            try (NotionExportSessions.Lease lease = sessions.lease(work.jobId(), source(work))) {
+                index = lease.session().index();
+            }
+            NotionExportLinkResolver byIndex = NotionExportLinkResolver.of(index);
             return path -> byIndex.pageIdForPath(path).or(() -> byName.pageIdForPath(path));
         } catch (MigrationStageException exception) {
             return byName;

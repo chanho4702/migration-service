@@ -197,7 +197,8 @@ public class NotionApiClient {
             }
             JsonNode error = parseQuietly(response.body());
             String code = error.path("code").asText(null);
-            if (status == 429 || status == 529) {
+            // 503도 속도 제한과 같게 다룬다 — 엔진 계약(CLAUDE.md: 429·503은 시도 횟수 없이 미룬다).
+            if (status == 429 || status == 529 || status == 503) {
                 if ("public_api_request_blocked".equals(error.path("additional_data").path("rate_limit_reason").asText(""))) {
                     throw new NotionApiException(NotionApiException.Kind.BLOCKED, status, code, null,
                             "blocked " + shape, null);
@@ -211,7 +212,7 @@ public class NotionApiClient {
                 sleep(retryAfter);
                 continue;
             }
-            if (status == 500 || status == 502 || status == 503 || status == 504 || status == 409) {
+            if (status == 500 || status == 502 || status == 504 || status == 409) {
                 retryOrThrow(attempt, null, NotionApiException.Kind.UNAVAILABLE, status,
                         "status " + status + " " + shape, null);
                 continue;

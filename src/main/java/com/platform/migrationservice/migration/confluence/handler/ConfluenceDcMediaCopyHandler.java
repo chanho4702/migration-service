@@ -49,6 +49,7 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import com.platform.migrationservice.migration.model.MigrationItem;
 
 /**
  * 첨부 본체를 원본에서 받아 **스테이징**하고, 그 사실을 IR에 반영한다(M2 §4.1).
@@ -170,6 +171,11 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
                     String.valueOf(file.version())));
         }
         intake.upsertBlobs(work.jobId(), declared);
+        // 이 문서의 blob 행을 한 번에 읽는다 — 첨부마다 키로 다시 찾지 않는다(Codex 64 #14)
+        Map<String, BlobLedger.BlobRow> rows = new java.util.HashMap<>();
+        for (BlobLedger.BlobRow loaded : blobs.forItem(work.jobId(), work.itemId())) {
+            rows.put(loaded.sourceKey(), loaded);
+        }
 
         for (SourceAttachment file : files) {
             if (file.size() > properties.maxAttachmentBytes()) {
@@ -177,7 +183,7 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
                         "attachment:" + file.filename()));
                 continue;
             }
-            BlobLedger.BlobRow row = blobs.findByKey(work.jobId(), blobKey(work, file)).orElse(null);
+            BlobLedger.BlobRow row = rows.get(MigrationItem.sourceKeyFor(blobKey(work, file)));
             if (row == null) {
                 continue;
             }
@@ -191,7 +197,7 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
             BlobTransferService.Staged staged;
             try {
                 // 통합 포트(W2): locator → DcBlobSourceOpener → 스풀·지문. 다른 공급자도 같은 길을 탄다.
-                staged = port.stage(work.jobId(), row.id());
+                staged = port.stage(row);
             } catch (MigrationStageException exception) {
                 if (exception.isRetryable()) {
                     // 원본이 잠시 못 받는 상태다(속도 제한 포함). 삼키면 첨부 빠진 문서가 "성공"으로 남는다.
@@ -218,7 +224,7 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
                     staged.sha256(), file.version(), row.id()));
         }
 
-        writeManifest(work.itemId(), entries);
+        writeManifest(work.jobId(), work.itemId(), entries);
         issues.addAll(renormalize(work, snapshotPayload, snapshot, entries));
         return MigrationStageOutcome.ok(issues);
     }
@@ -269,7 +275,7 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
             return List.of(MigrationStageIssue.warning(ConfluenceDcIssues.ATTACHMENT_REF_UNRESOLVED,
                     "page:" + work.externalObjectId()));
         }
-        payloads.write(work.itemId(), MigrationPayloadKind.IR, result.documentIr().toString());
+        payloads.write(work.jobId(), work.itemId(), MigrationPayloadKind.IR, result.documentIr().toString());
         issueReset.clearNormalizationIssues(work.itemId());
         return result.issues().stream()
                 .map(issue -> new MigrationStageIssue(issue.severity(), issue.code(), issue.sourcePath()))
@@ -285,9 +291,9 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
         }
     }
 
-    private void writeManifest(long itemId, List<MigrationMediaManifest.Entry> entries) {
+    private void writeManifest(long jobId, long itemId, List<MigrationMediaManifest.Entry> entries) {
         try {
-            payloads.write(itemId, MigrationPayloadKind.MEDIA_MANIFEST,
+            payloads.write(jobId, itemId, MigrationPayloadKind.MEDIA_MANIFEST,
                     objectMapper.writeValueAsString(MigrationMediaManifest.of(entries)));
         } catch (JsonProcessingException exception) {
             throw new IllegalStateException("첨부 목록을 기록하지 못했습니다", exception);

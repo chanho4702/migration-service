@@ -71,7 +71,7 @@ public class ConfluenceDcExtractHandler implements MigrationStageHandler {
         ObjectNode snapshot = objectMapper.createObjectNode();
         snapshot.put("snapshotVersion", ConfluenceStorageNormalizer.SNAPSHOT_VERSION);
         snapshot.set("content", trim(content, work.externalObjectId(), issues));
-        payloads.write(work.itemId(), MigrationPayloadKind.SNAPSHOT, snapshot.toString());
+        payloads.write(work.jobId(), work.itemId(), MigrationPayloadKind.SNAPSHOT, snapshot.toString());
 
         String observed = content.path("version").path("number").asText("");
         if (work.sourceVersion() != null && !work.sourceVersion().isBlank()

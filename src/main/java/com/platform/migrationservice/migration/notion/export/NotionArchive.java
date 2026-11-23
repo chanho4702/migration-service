@@ -27,6 +27,15 @@ public interface NotionArchive extends AutoCloseable {
     /** 좌표로 엔트리 바이트를 연다(크기·CRC 검증 스트림). */
     InputStream open(ZipEntryLocator locator) throws IOException;
 
+    /** 매니페스트 sha256 대조(값이 있는 파트만). 어긋나면 {@code PART_MISMATCH}. 구현이 할 수 없으면 아무것도 안 한다. */
+    default void verifyChecksums() throws IOException {
+    }
+
+    /** 같은 대조. 큰 파트를 읽는 동안 {@code progress}를 수시로 부른다(색인 lease 연장 — 50GB 파트는 몇 분 걸린다). */
+    default void verifyChecksums(Runnable progress) throws IOException {
+        verifyChecksums();
+    }
+
     @Override
     void close() throws IOException;
 }

@@ -73,7 +73,7 @@ public class NotionExportSessions {
     private final int maxSessions;
     private final Duration idle;
     private final NotionExportLimits limits = NotionExportLimits.defaults();
-    private final Map<Long, Session> sessions = new LinkedHashMap<>(16, 0.75f, true);
+    private final Map<Long, Entry> sessions = new LinkedHashMap<>();
 
     @Autowired
     public NotionExportSessions(MigrationSourcePaths paths, ObjectMapper objectMapper, ArchiveIndexStore store,
@@ -103,32 +103,65 @@ public class NotionExportSessions {
     }
 
     /**
-     * 잡의 세션. 없으면 열고 훑는다. 아카이브 거부(포맷·폭탄·경로)는 비재시도, IO는 재시도 실패로 올린다.
+     * 잡의 세션을 빌린다. 없으면 열고(색인이 없으면 만들고) 빌려준다. 다 쓰면 반드시 {@link Lease#close()} — 빌린 동안은
+     * 상한·유휴 정리로 닫히지 않는다(Codex 63: 발견·첨부 스트림이 쓰는 중인 아카이브를 다른 잡이 닫던 결함).
+     * 아카이브 거부(포맷·폭탄·경로)는 비재시도, IO는 재시도 실패로 올린다.
      */
-    public Session session(long jobId, MigrationSource source) {
+    public Lease lease(long jobId, MigrationSource source) {
         synchronized (sessions) {
             evictIdle();
-            Session existing = sessions.get(jobId);
+            Entry existing = sessions.get(jobId);
             if (existing != null) {
-                touch(jobId);
-                return existing;
+                existing.refs++;
+                existing.lastUsed = System.nanoTime();
+                return new Lease(jobId, existing.session);
             }
         }
         Session created = open(jobId, source);
         synchronized (sessions) {
-            Session raced = sessions.get(jobId);
+            Entry raced = sessions.get(jobId);
             if (raced != null) {
                 closeQuietly(created);
-                return raced;
+                raced.refs++;
+                raced.lastUsed = System.nanoTime();
+                return new Lease(jobId, raced.session);
             }
-            while (sessions.size() >= maxSessions) {
-                Long eldest = sessions.keySet().iterator().next();
-                closeQuietly(sessions.remove(eldest));
-                lastUsed.remove(eldest);
+            makeRoom();
+            Entry entry = new Entry(created);
+            entry.refs = 1;
+            sessions.put(jobId, entry);
+            return new Lease(jobId, created);
+        }
+    }
+
+    /** 빌린 세션. 닫으면 반납한다(세션 자체는 유휴 정리가 닫는다). 두 번 닫아도 한 번만 반납한다. */
+    public final class Lease implements AutoCloseable {
+        private final long jobId;
+        private final Session session;
+        private boolean released;
+
+        private Lease(long jobId, Session session) {
+            this.jobId = jobId;
+            this.session = session;
+        }
+
+        public Session session() {
+            return session;
+        }
+
+        @Override
+        public void close() {
+            synchronized (sessions) {
+                if (released) {
+                    return;
+                }
+                released = true;
+                Entry entry = sessions.get(jobId);
+                if (entry != null && entry.session == session) {
+                    entry.refs = Math.max(0, entry.refs - 1);
+                    entry.lastUsed = System.nanoTime();
+                }
             }
-            sessions.put(jobId, created);
-            touch(jobId);
-            return created;
         }
     }
 
@@ -136,40 +169,65 @@ public class NotionExportSessions {
         return scanner;
     }
 
-    /** 잡이 끝났거나 원본이 바뀌었을 때. */
+    /** 잡이 끝났거나 원본이 바뀌었을 때. 빌려 간 곳이 있으면 반납될 때까지 닫지 않는다(다음 유휴 정리가 닫는다). */
     public void close(long jobId) {
         synchronized (sessions) {
-            closeQuietly(sessions.remove(jobId));
-            lastUsed.remove(jobId);
+            Entry entry = sessions.get(jobId);
+            if (entry != null && entry.refs == 0) {
+                sessions.remove(jobId);
+                closeQuietly(entry.session);
+            }
         }
     }
 
     @PreDestroy
     public void closeAll() {
         synchronized (sessions) {
-            sessions.values().forEach(NotionExportSessions::closeQuietly);
+            sessions.values().forEach(entry -> closeQuietly(entry.session));
             sessions.clear();
-            lastUsed.clear();
         }
     }
 
-    private final Map<Long, Long> lastUsed = new LinkedHashMap<>();
+    /** 세션 한 칸 — 빌려 간 수와 마지막 사용 시각. */
+    private static final class Entry {
+        private final Session session;
+        private int refs;
+        private long lastUsed = System.nanoTime();
 
-    private void touch(long jobId) {
-        lastUsed.put(jobId, System.nanoTime());
+        private Entry(Session session) {
+            this.session = session;
+        }
     }
 
+    /** 빌려 간 곳이 없고 유휴 시간을 넘긴 세션만 닫는다. */
     private void evictIdle() {
         long now = System.nanoTime();
-        List<Long> stale = new ArrayList<>();
-        lastUsed.forEach((jobId, at) -> {
-            if (now - at > idle.toNanos()) {
-                stale.add(jobId);
+        sessions.entrySet().removeIf(item -> {
+            Entry entry = item.getValue();
+            if (entry.refs == 0 && now - entry.lastUsed > idle.toNanos()) {
+                closeQuietly(entry.session);
+                return true;
             }
+            return false;
         });
-        for (Long jobId : stale) {
-            closeQuietly(sessions.remove(jobId));
-            lastUsed.remove(jobId);
+    }
+
+    /** 상한에 닿았으면 빌려 간 곳이 없는 가장 오래된 세션을 닫는다. 전부 쓰는 중이면 상한을 잠시 넘긴다. */
+    private void makeRoom() {
+        while (sessions.size() >= maxSessions) {
+            Long victim = null;
+            long oldest = Long.MAX_VALUE;
+            for (Map.Entry<Long, Entry> item : sessions.entrySet()) {
+                if (item.getValue().refs == 0 && item.getValue().lastUsed < oldest) {
+                    oldest = item.getValue().lastUsed;
+                    victim = item.getKey();
+                }
+            }
+            if (victim == null) {
+                log.warn("노션 내보내기 세션이 모두 사용 중 — 상한({})을 잠시 넘긴다", maxSessions);
+                return;
+            }
+            closeQuietly(sessions.remove(victim).session);
         }
     }
 
@@ -220,6 +278,18 @@ public class NotionExportSessions {
         });
         NotionExportScanSummary summary;
         try {
+            // 매니페스트가 sha256을 줬으면 색인을 만들기 전에 대조한다(Codex 65 P2) — 같은 크기의 손상·바꿔치기 파트를
+            // 받아들이지 않는다. 파트 전체를 한 번 읽는 비용은 색인 빌드(잡당 한 번)에서만 치른다.
+            long[] lastRenew = {System.nanoTime()};
+            archive.verifyChecksums(() -> {
+                long now = System.nanoTime();
+                if (now - lastRenew[0] >= lease.toNanos() / 4) {
+                    lastRenew[0] = now;
+                    if (!store.renew(jobId, me, lease)) {
+                        throw new MigrationStageException(INDEX_LEASE_LOST, true);
+                    }
+                }
+            });
             summary = scanner.scan(archive, writer);
         } catch (NotionExportException exception) {
             MigrationStageException failure = NotionIssues.fromExport(exception);

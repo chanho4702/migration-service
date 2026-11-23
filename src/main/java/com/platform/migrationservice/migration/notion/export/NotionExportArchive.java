@@ -86,7 +86,13 @@ public final class NotionExportArchive implements NotionArchive {
     }
 
     /** 매니페스트 sha256 대조(선택). 파트 전체를 한 번 순차로 읽는다. */
+    @Override
     public void verifyChecksums() throws IOException {
+        verifyChecksums(() -> { });
+    }
+
+    @Override
+    public void verifyChecksums(Runnable progress) throws IOException {
         for (NotionExportPart part : parts) {
             if (part.expectedSha256() == null) {
                 continue;
@@ -109,6 +115,7 @@ public final class NotionExportArchive implements NotionArchive {
                 buffer.flip();
                 digest.update(buffer);
                 position += read;
+                progress.run();
             }
             String actual = HexFormat.of().formatHex(digest.digest());
             if (!actual.equals(part.expectedSha256().toLowerCase(Locale.ROOT))) {

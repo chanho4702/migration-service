@@ -15,4 +15,8 @@ public interface MigrationItemRepositoryCustom {
      */
     List<MigrationItem> findKeyset(long jobId, long after, MigrationItemStatus status, MigrationStage stage,
                                    String errorCode, Limit limit);
+
+    /** page 번호 방식(호환). 건너뛰는 행 수는 호출자가 상한을 둔다 — 깊은 OFFSET은 앞 행을 전부 읽는다. */
+    List<MigrationItem> findPage(long jobId, MigrationItemStatus status, MigrationStage stage, String errorCode,
+                                 int offset, int limit);
 }

@@ -69,12 +69,36 @@ public class MigrationLinkResolver {
     }
 
     /**
+     * 노션 페이지 임시 링크({@code notion-page:<uuid>}) 하나를 해석한다. 노션 두 공급자(내보내기·API)는 object map
+     * 이름공간 하나(NOTION)를 쓰므로 잡 공급자와 무관하게 그 이름공간에서 찾는다. 못 찾으면 RESOLVE에서는 임시 링크로
+     * 두고(아직 안 옮긴 문서), 마무리 pass에서는 원본 노션 URL로 되돌리고 보고한다 — DC와 같은 규칙(Codex 65).
+     */
+    public Resolution resolveNotion(String notionPageId, Context context) {
+        List<MigrationStageIssue> issues = new ArrayList<>();
+        Optional<Target> target = byObjectMap(MigrationProvider.NOTION, notionPageId, context);
+        if (target.isEmpty()) {
+            if (context.finalPass()) {
+                issues.add(MigrationStageIssue.warning(ConfluenceDcIssues.LINK_UNRESOLVED, "link:" + notionPageId));
+                return new Resolution(com.platform.migrationservice.migration.notion.NotionPageReference
+                        .notionUrl(notionPageId), issues);
+            }
+            return new Resolution(com.platform.migrationservice.migration.notion.NotionPageReference
+                    .tempTarget(notionPageId), issues);
+        }
+        return new Resolution("/wiki/spaces/" + target.get().spaceId() + "/pages/" + target.get().pageId(), issues);
+    }
+
+    /**
      * 이관 원장으로 찾는다. 대상 문서가 위키에서 사라졌으면(사람이 지웠다) 못 찾은 것으로 본다 —
      * 지워진 문서로 가는 링크를 만들어 두면 이관 뒤 404가 남는다.
      */
     private Optional<Target> byObjectMap(String contentId, Context context) {
+        return byObjectMap(context.provider(), contentId, context);
+    }
+
+    private Optional<Target> byObjectMap(MigrationProvider provider, String contentId, Context context) {
         MigrationObjectMapping mapping = mappings.findBySourceKey(MigrationObjectMapping.sourceKeyFor(
-                        context.provider(), context.sourceInstanceId(), contentId))
+                        provider, context.sourceInstanceId(), contentId))
                 .filter(row -> row.getTargetPageId() != null)
                 .orElse(null);
         if (mapping == null) {

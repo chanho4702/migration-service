@@ -65,7 +65,7 @@ public class ConfluenceDcNormalizeHandler implements MigrationStageHandler {
         } catch (ConfluenceNormalizationException e) {
             throw new MigrationStageException(ConfluenceDcIssues.SNAPSHOT_INVALID, false, e);
         }
-        payloads.write(work.itemId(), MigrationPayloadKind.IR, result.documentIr().toString());
+        payloads.write(work.jobId(), work.itemId(), MigrationPayloadKind.IR, result.documentIr().toString());
 
         List<MigrationStageIssue> issues = result.issues().stream()
                 .map(ConfluenceDcNormalizeHandler::toStageIssue)

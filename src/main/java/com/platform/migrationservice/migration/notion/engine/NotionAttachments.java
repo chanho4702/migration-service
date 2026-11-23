@@ -51,7 +51,7 @@ public class NotionAttachments {
                 continue;
             }
             try {
-                port.stage(work.jobId(), row.id());
+                port.stage(row);
                 any = true;
             } catch (MigrationStageException exception) {
                 if (exception.isRetryable()) {
@@ -79,7 +79,7 @@ public class NotionAttachments {
             }
             String key = support.readJson(row.locatorJson(), NotionIssues.SNAPSHOT_INVALID).path("key").asText("");
             try {
-                BlobTransferService.Uploaded uploaded = port.upload(work.jobId(), row.id(), work.requestedBy(), pageId,
+                BlobTransferService.Uploaded uploaded = port.upload(row, work.requestedBy(), pageId,
                         importKey(work, key), false);
                 byFilename.put(row.filename(), new MigrationAttachmentImporter.Registered.Entry(
                         uploaded.attachmentId(), uploaded.inlineUrl(), uploaded.downloadUrl(), row.mediaType()));

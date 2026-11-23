@@ -88,6 +88,8 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
     @Autowired MigrationObjectMappingRepository mappings;
     @Autowired FakePermissionClient permissions;
     @Autowired NotionExportSessions sessions;
+    @Autowired NotionApiDiscoverySource apiDiscovery;
+    @Autowired com.platform.migrationservice.migration.MigrationItemIntake intake;
     @Value("${platform.migration.source-dir}") String sourceDir;
 
     private final ObjectMapper json = new ObjectMapper();
@@ -144,7 +146,9 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
         }
         String bodies = String.join("\n", wiki.pages().stream().map(page -> page.content).toList());
         assertThat(bodies).contains(":::details[접힌 내용]").contains("::::columns")
-                .contains(":::properties").contains("| 이름 | 상태 |").contains("](notion-page:");
+                .contains(":::properties").contains("| 이름 | 상태 |");
+        // 문서 사이 링크: 게시 전에 옮긴 문서로, 나머지는 잡 마무리 링크 정리가 위키 주소로 바꿨다 — 임시 링크가 남지 않는다
+        assertThat(bodies).doesNotContain("notion-page:").contains("](/wiki/spaces/" + spaceId + "/pages/");
         // 첨부: 원장에는 zip 좌표, 위키에는 바이트(sha256 대조), 본문 참조는 위키가 준 주소로 바뀌었다
         Integer blobs = jdbc.queryForObject("SELECT count(*) FROM migration_blob WHERE job_id = ?", Integer.class,
                 job.getId());
@@ -159,13 +163,16 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
         assertThat(bodies).contains("file-0.bin](");
         assertThat(issueCodes(job.getId())).doesNotContain("NOTION_MEDIA_NOT_COPIED");
 
-        // 재실행 — 원본이 그대로면 새 문서·새 리비전이 없다
+        // 재실행 — 원본이 그대로면 새 문서·새 리비전이 없다(첫 실행의 링크 정리 리비전까지가 전부)
+        Map<Long, Integer> revisions = new java.util.HashMap<>();
+        wiki.pages().forEach(page -> revisions.put(page.id, page.revisions.size()));
+        assertThat(revisions.values()).allSatisfy(count -> assertThat(count).isBetween(1, 2));
         MigrationJob again = exportJob("workspace-export");
         runner.runNow(again.getId(), NOW);
         migrations.start(ADMIN, again.getId(), NOW);
         worker.drain(again.getId(), 500, () -> NOW);
         assertThat(wiki.pageCount()).isEqualTo((int) expected.pageCount());
-        assertThat(wiki.pages()).allSatisfy(page -> assertThat(page.revisions).hasSize(1));
+        assertThat(wiki.pages()).allSatisfy(page -> assertThat(page.revisions).hasSize(revisions.get(page.id)));
         // 다시 받지도 올리지도 않는다 — 이번 잡의 blob은 원본 그대로라 건너뛰고 잡은 마감된다
         assertThat(wiki.pages().stream().mapToLong(page -> page.attachments.size()).sum())
                 .isEqualTo(expected.assetCount());
@@ -185,16 +192,21 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
         worker.drain(job.getId(), 500, () -> NOW);
 
         assertThat(items.findByJobIdAndStatusOrderByIdAsc(job.getId(), MigrationItemStatus.DEAD_LETTER)).isEmpty();
-        assertThat(wiki.pageCount()).isEqualTo(5);
+        assertThat(wiki.pageCount()).as(jdbc.queryForList("SELECT external_object_id || ':' || status || ':' || stage "
+                + "|| ':' || coalesce(last_error_code, '-') FROM migration_item WHERE job_id = ? ORDER BY id",
+                String.class, job.getId()).toString()).isEqualTo(5);
         long root = targetOf("workspace-shared", ids.root());
         long child = targetOf("workspace-shared", ids.child());
         long database = targetOf("workspace-shared", ids.database());
         assertThat(wiki.page(child).parentId).isEqualTo(root);
         assertThat(wiki.page(database).parentId).isEqualTo(root);
         assertThat(wiki.page(targetOf("workspace-shared", ids.row())).parentId).isEqualTo(database);
-        assertThat(wiki.page(root).content).contains("[하위 문서](notion-page:" + ids.child() + ")");
+        // 노션 페이지 링크는 옮겨진 대상 문서 주소로(Codex 65 P1)
+        assertThat(wiki.page(root).content).contains("[하위 문서](/wiki/spaces/" + spaceId + "/pages/" + child + ")")
+                .doesNotContain("notion-page:");
         assertThat(wiki.page(database).content).contains("| 이름 | 상태 |")
-                .contains("[첫 행](notion-page:" + ids.row() + ")").contains(":status[완료]{.success}");
+                .contains("[첫 행](/wiki/spaces/" + spaceId + "/pages/" + targetOf("workspace-shared", ids.row()) + ")")
+                .contains(":status[완료]{.success}");
         assertThat(wiki.page(targetOf("workspace-shared", ids.row())).content).startsWith(":::properties");
         // 파일은 URL이 아니라 위치로 원장에 — 전송 직전에 블록을 다시 조회해 받은 서명 URL로 내려받았다
         String locator = jdbc.queryForObject("SELECT source_locator FROM migration_blob WHERE job_id = ?",
@@ -227,6 +239,47 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
         assertThat(targetOf("workspace-shared", ids.child())).isEqualTo(child);
         assertThat(wiki.page(child).title).isEqualTo("하위 문서 v2");
         assertThat(wiki.page(child).content).contains("내보내기에서 온 본문");
+    }
+
+    @Test
+    void API_발견은_원본_요청마다_lease를_확인해_끊기고_크기가_일정한_커서에서_잇는다() {
+        // Codex 65 P1(lease) + 64 #11(frontier) — 큐 JSON 대신 원장이 frontier, 커서는 {after, partial}뿐이다
+        Ids ids = seedNotion();
+        MigrationJob job = apiJob("workspace-lease", ids.root());
+        Map<String, String> checkpoints = new java.util.concurrent.ConcurrentHashMap<>();
+        java.util.Set<String> done = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        int[] budget = {3};
+        List<String> cursors = new java.util.ArrayList<>();
+        com.platform.migrationservice.migration.discovery.DiscoveryContext context =
+                new com.platform.migrationservice.migration.discovery.DiscoveryContext() {
+                    public long jobId() { return job.getId(); }
+                    public Instant now() { return NOW; }
+                    public MigrationSource source() { return sources.findById(job.getId()).orElseThrow(); }
+                    public java.util.Optional<String> cursor(String key) { return java.util.Optional.ofNullable(checkpoints.get(key)); }
+                    public boolean isDone(String key) { return done.contains(key); }
+                    public int accept(String key, String next, List<com.platform.migrationservice.migration.discovery.DiscoveredItem> batch) {
+                        checkpoints.put(key, next);
+                        cursors.add(next);
+                        return intake.upsertBatch(job.getId(), batch);
+                    }
+                    public int acceptBlobs(List<com.platform.migrationservice.migration.discovery.DiscoveredBlob> blobs) { return 0; }
+                    public void markDone(String key, String last) { checkpoints.put(key, last); done.add(key); }
+                    public void recordSourceName(String name) { }
+                    public boolean keepGoing() { return budget[0]-- > 0; }
+                };
+
+        apiDiscovery.discover(context);
+        long partial = jdbc.queryForObject("SELECT count(*) FROM migration_item WHERE job_id = ?", Long.class,
+                job.getId());
+        assertThat(partial).isLessThan(5);
+        assertThat(done).doesNotContain(NotionApiDiscoverySource.EXPAND);
+
+        budget[0] = Integer.MAX_VALUE;
+        apiDiscovery.discover(context);
+        assertThat(jdbc.queryForList("SELECT external_object_id FROM migration_item WHERE job_id = ?", String.class,
+                job.getId())).containsExactlyInAnyOrder(ids.root(), ids.child(), ids.database(), ids.row(), ids.row2());
+        assertThat(done).contains(NotionApiDiscoverySource.ROOTS, NotionApiDiscoverySource.EXPAND);
+        assertThat(cursors).allSatisfy(cursor -> assertThat(cursor.length()).isLessThan(200));
     }
 
     /* ── 도구 ─────────────────────────────────────────────── */

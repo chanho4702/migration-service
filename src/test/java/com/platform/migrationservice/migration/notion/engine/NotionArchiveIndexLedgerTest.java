@@ -116,7 +116,7 @@ class NotionArchiveIndexLedgerTest extends WikiImportTestSupport {
 
         // 재시작 — 새 노드(빈 세션 캐시)는 READY를 그대로 쓴다
         NotionExportSessions restarted = sessions("node-a");
-        NotionExportSessions.Session again = restarted.session(job.getId(), source);
+        NotionExportSessions.Session again = restarted.lease(job.getId(), source).session();
         assertThat(again.summary().pages()).isEqualTo(expected.pageCount());
         assertThat(store.read(job.getId()).orElseThrow().buildCount()).isEqualTo(1);
         restarted.closeAll();
@@ -125,7 +125,7 @@ class NotionArchiveIndexLedgerTest extends WikiImportTestSupport {
         Path part = expected.partFiles().get(0);
         Files.setLastModifiedTime(part, FileTime.from(Instant.now().plusSeconds(60)));
         NotionExportSessions changed = sessions("node-b");
-        changed.session(job.getId(), source);
+        changed.lease(job.getId(), source).session();
         assertThat(store.read(job.getId()).orElseThrow().buildCount()).isEqualTo(2);
         assertThat(store.countEntries(job.getId())).isEqualTo(entries);
         changed.closeAll();
@@ -141,14 +141,14 @@ class NotionArchiveIndexLedgerTest extends WikiImportTestSupport {
 
         // 죽은 노드가 반쯤 넣고 lease가 남은 상태 — 다른 노드는 물러난다
         NotionExportSessions first = sessions("node-dead");
-        first.session(job.getId(), source);
+        first.lease(job.getId(), source).session();
         first.closeAll();
         jdbc.update("UPDATE migration_archive_index SET state = 'BUILDING', owner = 'node-dead', "
                 + "lease_expires_at = ?, fingerprint = ? WHERE job_id = ?",
                 Timestamp.from(Instant.now().plusSeconds(120)), "0".repeat(64), job.getId());
         NotionExportSessions other = sessions("node-live");
         try {
-            other.session(job.getId(), source);
+            other.lease(job.getId(), source).session();
             throw new AssertionError("다른 노드가 빌드 중이면 물러나야 한다");
         } catch (MigrationStageException busy) {
             assertThat(busy.getCode()).isEqualTo(NotionExportSessions.INDEX_BUILDING);
@@ -158,7 +158,7 @@ class NotionArchiveIndexLedgerTest extends WikiImportTestSupport {
         // lease가 끝나면 이어받는다 — 남은 엔트리를 지우고 다시 만든다
         jdbc.update("UPDATE migration_archive_index SET lease_expires_at = ? WHERE job_id = ?",
                 Timestamp.from(Instant.now().minusSeconds(1)), job.getId());
-        NotionExportSessions.Session session = other.session(job.getId(), source);
+        NotionExportSessions.Session session = other.lease(job.getId(), source).session();
         ArchiveIndexStore.IndexState state = store.read(job.getId()).orElseThrow();
         assertThat(state.state()).isEqualTo("READY");
         assertThat(state.buildCount()).isEqualTo(2);
@@ -187,7 +187,7 @@ class NotionArchiveIndexLedgerTest extends WikiImportTestSupport {
         NotionExportSessions node = sessions("node-a");
         for (int attempt = 0; attempt < 2; attempt++) {
             try {
-                node.session(job.getId(), source);
+                node.lease(job.getId(), source).session();
                 throw new AssertionError("Markdown 내보내기는 거부돼야 한다");
             } catch (MigrationStageException rejected) {
                 assertThat(rejected.getCode()).isEqualTo("NOTION_EXPORT_UNSUPPORTED_EXPORT_FORMAT");
@@ -199,16 +199,78 @@ class NotionArchiveIndexLedgerTest extends WikiImportTestSupport {
     }
 
     @Test
-    void 깨끗한_DB에_Flyway가_V1부터_빈틈없이_순서대로_적용된다() {
+    void 빌려_간_세션은_상한을_넘겨도_닫지_않고_반납된_것부터_닫는다() throws Exception {
+        // Codex 63 P1 — 상한(여기서는 1)에 닿으면 가장 오래된 세션을 닫았다. 다른 잡의 발견·첨부 스트림이 쓰는 중이어도.
+        SyntheticNotionExport.seed(5).pages(30).fanout(5).databases(0).attachmentsPerPage(1).parts(1)
+                .sitemap(false).deflate(false).recordExpectations(false).write(exportDir);
+        MigrationJob a = job();
+        MigrationJob b = job();
+        MigrationSource sourceA = sources.findById(a.getId()).orElseThrow();
+        MigrationSource sourceB = sources.findById(b.getId()).orElseThrow();
+        NotionExportSessions node = new NotionExportSessions(paths, json, store, jdbc, () -> "node-a",
+                Duration.ofMinutes(2), 1, Duration.ofMinutes(30));
+        try {
+            NotionExportSessions.Lease held = node.lease(a.getId(), sourceA);
+            NotionExportSessions.Lease other = node.lease(b.getId(), sourceB);
+            // A는 아직 빌려 간 상태 — B를 여느라 닫히지 않았다
+            List<NotionExportPageRef> refs = new ArrayList<>();
+            node.scanner().forEachPage(held.session().archive(), held.session().index(), refs::add);
+            assertThat(refs).hasSize(30);
+            NotionExportPageRef first = refs.get(0);
+            try (java.io.InputStream input = held.session().archive().open(
+                    held.session().index().page(first.path()).orElseThrow().locator())) {
+                assertThat(input.readAllBytes()).isNotEmpty();
+            }
+            held.close();
+            held.close(); // 두 번 반납해도 한 번만 센다
+            other.close();
+            // 둘 다 반납됐다 — 같은 잡을 다시 빌리면 같은 세션(다시 열지 않는다)
+            try (NotionExportSessions.Lease again = node.lease(b.getId(), sourceB)) {
+                assertThat(again.session()).isSameAs(other.session());
+            }
+        } finally {
+            node.closeAll();
+        }
+    }
+
+    @Test
+    void 매니페스트_sha256이_어긋난_파트는_색인을_만들기_전에_거부한다() throws Exception {
+        // Codex 65 P2 — 크기만 같은 손상·바꿔치기 파트를 받아들이지 않는다
+        SyntheticNotionExport.Expected expected = SyntheticNotionExport.seed(6).pages(10).fanout(5).databases(0)
+                .attachmentsPerPage(0).parts(1).sitemap(false).deflate(false).recordExpectations(false)
+                .write(exportDir);
+        Path part = expected.partFiles().get(0);
+        MigrationJob job = jobs.save(MigrationJob.create(MigrationProvider.NOTION_EXPORT, "workspace-sha", 1L, 11L,
+                MigrationJobMode.IMPORT));
+        ObjectNode config = json.createObjectNode();
+        config.putObject("location").put("kind", "MOUNT")
+                .putArray("parts").addObject()
+                .put("path", Path.of(sourceDir).relativize(part).toString().replace('\\', '/'))
+                .put("sizeBytes", Files.size(part)).put("sha256", "0".repeat(64));
+        sources.save(MigrationSource.ofConfig(job.getId(), config.toString(), null));
+        NotionExportSessions node = sessions("node-a");
+        try {
+            node.lease(job.getId(), sources.findById(job.getId()).orElseThrow());
+            throw new AssertionError("sha256이 어긋나면 거부해야 한다");
+        } catch (MigrationStageException rejected) {
+            assertThat(rejected.getCode()).isEqualTo("NOTION_EXPORT_PART_MISMATCH");
+            assertThat(rejected.isRetryable()).isFalse();
+            assertThat(store.read(job.getId()).orElseThrow().state()).isEqualTo("FAILED");
+        } finally {
+            node.closeAll();
+        }
+    }
+
+    @Test
+    void 깨끗한_DB에_Flyway가_V1부터_순서대로_적용된다() {
         // V4(이 색인)는 W2~W6(V5~V7)보다 늦게 만들었지만 번호는 앞이다 — 배포 전 main에 함께 들어가 순서대로 깔린다
         List<String> versions = jdbc.queryForList(
                 "SELECT version FROM flyway_schema_history WHERE success AND version IS NOT NULL "
                         + "ORDER BY installed_rank", String.class);
-        // 번호가 늘어도(V8 이후) 이 테스트를 고치지 않게 "1부터 빈틈없이 순서대로"를 본다.
-        assertThat(versions).hasSizeGreaterThanOrEqualTo(7);
-        for (int i = 0; i < versions.size(); i++) {
-            assertThat(versions.get(i)).isEqualTo(String.valueOf(i + 1));
-        }
+        // 번호가 늘어도(V8 이후) 이 테스트를 고치지 않게 — 앞 여덟 개는 빈틈없이, 전체는 오름차순, V10(BE4)이 있다.
+        // V9(BE1 예약)가 아직 없으면 9 자리가 빈다 — 예약 번호라 빈틈으로 보지 않는다.
+        assertThat(versions).startsWith("1", "2", "3", "4", "5", "6", "7", "8").contains("10");
+        assertThat(versions.stream().map(Integer::parseInt).toList()).isSorted();
         assertThat(jdbc.queryForObject("SELECT to_regclass('migration_archive_entry') IS NOT NULL", Boolean.class))
                 .isTrue();
     }
@@ -228,7 +290,7 @@ class NotionArchiveIndexLedgerTest extends WikiImportTestSupport {
             long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(3);
             while (true) {
                 try {
-                    return node.session(jobId, source);
+                    return node.lease(jobId, source).session();
                 } catch (MigrationStageException busy) {
                     if (!NotionExportSessions.INDEX_BUILDING.equals(busy.getCode()) || System.nanoTime() > deadline) {
                         throw busy;

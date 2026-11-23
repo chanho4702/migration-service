@@ -61,7 +61,6 @@ import com.platform.migrationservice.migration.source.MigrationSourcePaths;
 import lombok.RequiredArgsConstructor;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Limit;
-import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -204,6 +203,11 @@ public class MigrationJobService {
                     throw new IllegalArgumentException(
                             "원본 인스턴스 식별자가 필요합니다 — 원본 사이트 주소의 호스트(예: wiki.example.com)를 넣으세요");
                 }
+                if (req.provider() == MigrationProvider.NOTION_EXPORT
+                        && (location.kind() == MigrationLocationRequest.Kind.S3
+                        || MigrationSourceService.hasS3Part(location))) {
+                    throw new IllegalArgumentException(MigrationSourceService.NOTION_S3_UNSUPPORTED);
+                }
                 ObjectNode config = json.createObjectNode();
                 ObjectNode loc = config.putObject("location");
                 loc.put("kind", location.kind().name());
@@ -318,6 +322,9 @@ public class MigrationJobService {
      * 항목 표. {@code after}가 있으면 키셋(다음 묶음은 nextAfter로), 없으면 예전 page 번호 방식이다 —
      * page 방식도 총계는 집계에서 읽고(count(*) 없음), 페이지 안은 id 키셋으로 건너뛴다.
      */
+    /** page 번호 방식이 건너뛸 수 있는 최대 행 수. */
+    static final int MAX_PAGE_OFFSET = 10_000;
+
     @Transactional(readOnly = true)
     public MigrationItemPageResponse listItems(long userId, long jobId, MigrationItemStatus status,
                                                MigrationStage stage, int page) {
@@ -342,7 +349,11 @@ public class MigrationJobService {
             pageNumber = -1;
         } else {
             pageNumber = Math.max(page, 0);
-            found = items.findFiltered(jobId, status, stage, PageRequest.of(pageNumber, size));
+            // 깊은 OFFSET은 앞 행을 전부 읽는다(Codex 64 #12) — page 방식은 앞쪽만, 그 너머는 키셋(after)으로
+            if ((long) pageNumber * size > MAX_PAGE_OFFSET) {
+                throw new IllegalArgumentException("앞 " + MAX_PAGE_OFFSET + "건 너머는 page 대신 after(nextAfter)로 넘기세요");
+            }
+            found = items.findPage(jobId, status, stage, code, pageNumber * size, size);
         }
         Long nextAfter = found.size() == size ? found.get(found.size() - 1).getId() : null;
         return new MigrationItemPageResponse(found.stream().map(MigrationItemResponse::from).toList(),

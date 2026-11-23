@@ -32,6 +32,20 @@ public class MigrationLinkRewriter {
         return rewrite(markdown, context, DcPageReference::parseTemp);
     }
 
+    /** 노션 임시 링크({@code notion-page:}) — RESOLVE(finalPass=false)와 마무리 pass(true)가 같이 쓴다. */
+    public Result rewriteNotionLinks(String markdown, MigrationLinkResolver.Context context) {
+        List<MigrationStageIssue> issues = new ArrayList<>();
+        String rewritten = MarkdownLinkTargets.rewrite(markdown, target ->
+                com.platform.migrationservice.migration.notion.NotionPageReference.parseTemp(target)
+                        .map(pageId -> {
+                            MigrationLinkResolver.Resolution resolution = resolver.resolveNotion(pageId, context);
+                            issues.addAll(resolution.issues());
+                            return resolution.target();
+                        })
+                        .orElse(null));
+        return new Result(rewritten, issues);
+    }
+
     private Result rewrite(String markdown, MigrationLinkResolver.Context context,
                            ReferenceParser parser) {
         List<MigrationStageIssue> issues = new ArrayList<>();

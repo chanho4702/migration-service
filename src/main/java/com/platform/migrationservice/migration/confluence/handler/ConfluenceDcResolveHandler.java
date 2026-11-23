@@ -97,7 +97,7 @@ public class ConfluenceDcResolveHandler implements MigrationStageHandler {
                 : new DocumentIrMarkdownContext(source.getSpaceKey(), source.getBaseUrl());
 
         DocumentIrMarkdownResult rendered = markdownWriter.write(ir, context);
-        payloads.write(work.itemId(), MigrationPayloadKind.MARKDOWN, rendered.markdown());
+        payloads.write(work.jobId(), work.itemId(), MigrationPayloadKind.MARKDOWN, rendered.markdown());
         List<MigrationStageIssue> issues = new ArrayList<>(rendered.issues());
 
         if (work.dryRun()) {
@@ -144,7 +144,7 @@ public class ConfluenceDcResolveHandler implements MigrationStageHandler {
         issues.addAll(linked.issues());
         // 산출물은 "이 문서에 마지막으로 쓴 본문"이어야 한다. 잡 마무리의 링크 정리가 이 값에서
         // 임시 링크(dc-page:)를 찾으므로, 여기서 갱신하지 않으면 정리 pass가 아무것도 못 찾는다.
-        payloads.write(work.itemId(), MigrationPayloadKind.MARKDOWN, linked.markdown());
+        payloads.write(work.jobId(), work.itemId(), MigrationPayloadKind.MARKDOWN, linked.markdown());
 
         ImportedPageWriter.ImportedPage page = toImportedPage(work, source, snapshot,
                 linked.markdown(), issues);
@@ -199,7 +199,7 @@ public class ConfluenceDcResolveHandler implements MigrationStageHandler {
         issues.addAll(rewritten.issues());
         if (!rewritten.markdown().equals(markdown)) {
             pageWriter.rewriteBody(actorId, pageId, rewritten.markdown());
-            payloads.write(work.itemId(), MigrationPayloadKind.MARKDOWN, rewritten.markdown());
+            payloads.write(work.jobId(), work.itemId(), MigrationPayloadKind.MARKDOWN, rewritten.markdown());
         }
         return issues;
     }

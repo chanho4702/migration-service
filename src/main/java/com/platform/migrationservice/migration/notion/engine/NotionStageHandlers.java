@@ -3,6 +3,8 @@ package com.platform.migrationservice.migration.notion.engine;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.platform.migrationservice.migration.ImportKeys;
 import com.platform.migrationservice.migration.confluence.ImportedPageWriter;
+import com.platform.migrationservice.migration.confluence.link.MigrationLinkResolver;
+import com.platform.migrationservice.migration.confluence.link.MigrationLinkRewriter;
 import com.platform.migrationservice.migration.confluence.media.MigrationAttachmentImporter;
 import com.platform.migrationservice.migration.ir.DocumentIrMarkdownContext;
 import com.platform.migrationservice.migration.ir.DocumentIrMarkdownResult;
@@ -214,12 +216,13 @@ public class NotionStageHandlers {
         final WikiImportApi wiki;
         final NotionAttachments attachments;
         final MigrationAttachmentImporter attachmentImporter;
+        final MigrationLinkRewriter linkRewriter;
 
         ResolveDependencies(NotionStageSupport support, DocumentIrMarkdownWriter markdownWriter,
                             ImportedPageWriter pageWriter, MigrationObjectMappingWriter objectMappings,
                             MigrationObjectMappingRepository mappings, MigrationItemRepository items,
                             MigrationParentWait parentWait, WikiImportApi wiki, NotionAttachments attachments,
-                            MigrationAttachmentImporter attachmentImporter) {
+                            MigrationAttachmentImporter attachmentImporter, MigrationLinkRewriter linkRewriter) {
             this.support = support;
             this.markdownWriter = markdownWriter;
             this.pageWriter = pageWriter;
@@ -230,6 +233,7 @@ public class NotionStageHandlers {
             this.wiki = wiki;
             this.attachments = attachments;
             this.attachmentImporter = attachmentImporter;
+            this.linkRewriter = linkRewriter;
         }
     }
 
@@ -265,12 +269,21 @@ public class NotionStageHandlers {
                     deps.support.payloads().require(work.itemId(), MigrationPayloadKind.IR).body(),
                     NotionIssues.IR_INVALID);
             DocumentIrMarkdownResult rendered = deps.markdownWriter.write(ir, DocumentIrMarkdownContext.none());
-            deps.support.payloads().write(work.itemId(), MigrationPayloadKind.MARKDOWN, rendered.markdown());
+            deps.support.payloads().write(work.jobId(), work.itemId(), MigrationPayloadKind.MARKDOWN, rendered.markdown());
             List<MigrationStageIssue> issues = new ArrayList<>(rendered.issues());
             if (work.dryRun()) {
                 return MigrationStageOutcome.ok(issues);
             }
             long actorId = work.requestedBy();
+            // 이미 옮겨진 노션 페이지로 가는 링크는 지금 위키 주소로 — 못 찾은 것은 notion-page: 임시 링크로 남아 잡 마무리의
+            // 링크 정리가 마저 잇는다(Codex 65 P1). 산출물은 "이 문서에 마지막으로 쓴 본문"이어야 정리 pass가 찾는다 —
+            // 원본이 그대로라 다시 쓰지 않는 문서도 해석한 본문을 남긴다(아니면 정리 pass가 같은 본문을 리비전으로 또 쌓는다).
+            MigrationLinkRewriter.Result linked = deps.linkRewriter.rewriteNotionLinks(rendered.markdown(),
+                    new MigrationLinkResolver.Context(MAPPING_PROVIDER, work.sourceInstanceId(), null,
+                            work.targetSpaceId(), actorId, false));
+            issues.addAll(linked.issues());
+            String markdown = linked.markdown();
+            deps.support.payloads().write(work.jobId(), work.itemId(), MigrationPayloadKind.MARKDOWN, markdown);
             String canonicalId = canonicalId(ir, work);
             String mappingKey = MigrationObjectMapping.sourceKeyFor(MAPPING_PROVIDER, work.sourceInstanceId(),
                     canonicalId);
@@ -284,10 +297,11 @@ public class NotionStageHandlers {
                 return MigrationStageOutcome.page(existingPageId, issues);
             }
 
+
             Instant updatedAt = parseInstant(ir.path("source").path("sourceVersion").asText(""));
             Instant timestamp = updatedAt == null ? work.now() : updatedAt;
             ImportedPageWriter.ImportedPage page = new ImportedPageWriter.ImportedPage(work.targetSpaceId(),
-                    parent(work, issues), canonicalId, ir.path("title").asText(""), rendered.markdown(), actorId,
+                    parent(work, issues), canonicalId, ir.path("title").asText(""), markdown, actorId,
                     "Notion", false, NotionPageReference.notionUrl(canonicalId), timestamp, timestamp, List.of(),
                     work.siblingOrder(), WikiImportApi.ImportedPageType.PAGE, List.of(),
                     // 노션 두 공급자는 같은 키 계열("notion") — 내보내기 뒤 API 델타가 위키에서도 같은 문서다
@@ -305,7 +319,7 @@ public class NotionStageHandlers {
             }
             deps.objectMappings.bindTargetPage(MAPPING_PROVIDER, work.sourceInstanceId(), canonicalId, pageId,
                     work.jobId());
-            issues.addAll(attachBody(work, pageId, rendered.markdown()));
+            issues.addAll(attachBody(work, pageId, markdown));
             deps.objectMappings.upsert(MAPPING_PROVIDER, work.sourceInstanceId(), canonicalId, work.sourceVersion(),
                     work.sourceChecksum(), pageId, work.jobId());
             return MigrationStageOutcome.page(pageId, issues);
@@ -352,7 +366,7 @@ public class NotionStageHandlers {
             issues.addAll(rewritten.issues());
             if (!rewritten.markdown().equals(markdown)) {
                 deps.pageWriter.rewriteBody(work.requestedBy(), pageId, rewritten.markdown());
-                deps.support.payloads().write(work.itemId(), MigrationPayloadKind.MARKDOWN, rewritten.markdown());
+                deps.support.payloads().write(work.jobId(), work.itemId(), MigrationPayloadKind.MARKDOWN, rewritten.markdown());
             }
             return issues;
         }

@@ -88,6 +88,42 @@ class MigrationPayloadStoreTest extends WikiImportTestSupport {
     }
 
     @Test
+    void 바이트는_샤드_카운터가_맞추고_잡_정리는_묶음으로_지우며_디렉터리까지_치운다() throws Exception {
+        // Codex 64 #8 — 정비 루프의 산출물 행 전체 sum을 카운터(V10 트리거)로, purgeJob은 상수 메모리 묶음 삭제로
+        MigrationJob job = jobs.save(MigrationJob.create(MigrationProvider.CONFLUENCE_DC, "x", 1L, 1L,
+                MigrationJobMode.IMPORT));
+        int count = MigrationPayloadStore.PURGE_BATCH + 7;
+        for (int index = 0; index < count; index++) {
+            MigrationItem item = items.save(MigrationItem.pending(job.getId(), "p" + index, "1", "a".repeat(64),
+                    "dc:content/p" + index));
+            store.write(job.getId(), item.getId(), MigrationPayloadKind.MARKDOWN, "# 문서 " + index);
+        }
+        long expected = jdbc.queryForObject("SELECT sum(size_bytes) FROM migration_payload WHERE job_id = ?", Long.class,
+                job.getId());
+        assertThat(jdbc.queryForObject("SELECT sum(bytes) FROM migration_payload_usage WHERE job_id = ?", Long.class,
+                job.getId())).isEqualTo(expected);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM migration_payload_usage WHERE job_id = ?", Long.class,
+                job.getId())).isEqualTo(16);
+
+        // 덮어쓰기도 차이만큼 맞춘다
+        MigrationItem first = items.findByJobIdAndStatusOrderByIdAsc(job.getId(),
+                com.platform.migrationservice.migration.model.MigrationItemStatus.PENDING).get(0);
+        long before = jdbc.queryForObject("SELECT size_bytes FROM migration_payload WHERE item_id = ?", Long.class,
+                first.getId());
+        store.write(job.getId(), first.getId(), MigrationPayloadKind.MARKDOWN, "가".repeat(50_000));
+        long after = jdbc.queryForObject("SELECT size_bytes FROM migration_payload WHERE item_id = ?", Long.class,
+                first.getId());
+        assertThat(jdbc.queryForObject("SELECT sum(bytes) FROM migration_payload_usage WHERE job_id = ?", Long.class,
+                job.getId())).isEqualTo(expected - before + after);
+
+        assertThat(store.purgeJob(job.getId())).isEqualTo(count);
+        assertThat(rows.count()).isZero();
+        assertThat(jdbc.queryForObject("SELECT sum(bytes) FROM migration_payload_usage WHERE job_id = ?", Long.class,
+                job.getId())).isZero();
+        assertThat(Files.exists(staging.dir().resolve("payloads").resolve(String.valueOf(job.getId())))).isFalse();
+    }
+
+    @Test
     void V3_이전의_인라인_본문도_그대로_읽힌다() {
         MigrationItem item = item();
         rows.saveAndFlush(MigrationPayload.of(item.getId(), MigrationPayloadKind.IR, "{\"legacy\":true}"));
