@@ -92,6 +92,7 @@ public class FakeWikiImportServer {
         partLog.clear();
         rawUploads.set(0);
         contentReplaces.set(0);
+        rawFailStatus = 0;
         uploadMode = "proxy";
         presignUnreachable = false;
         rawMaxBytes = 16L * 1024 * 1024;
@@ -841,7 +842,15 @@ public class FakeWikiImportServer {
         }
     }
 
+    /** 0이 아니면 raw 업로드를 이 상태로 거부한다(본문은 읽어 버린다) — 첨부 데드레터 시나리오. */
+    public volatile int rawFailStatus;
+
     private void uploadRaw(HttpExchange exchange, long pageId) throws IOException {
+        if (rawFailStatus != 0) {
+            drain(exchange.getRequestBody(), sha256(), null);
+            respondError(exchange, rawFailStatus, "주입된 거부");
+            return;
+        }
         FakePage page = pages.get(pageId);
         if (page == null) {
             respondError(exchange, 404, "문서를 찾을 수 없습니다: " + pageId);

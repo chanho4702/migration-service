@@ -75,6 +75,7 @@ public class ConfluenceDcResolveHandler implements MigrationStageHandler {
     private final WikiImportApi wiki;
     private final com.platform.migrationservice.wiki.WikiPageExistence existence;
     private final ObjectMapper objectMapper;
+    private final com.platform.migrationservice.migration.blob.BlobLedger blobs;
     private final com.platform.migrationservice.migration.worker.MigrationParentWait parentWait;
 
     @Override
@@ -121,6 +122,17 @@ public class ConfluenceDcResolveHandler implements MigrationStageHandler {
             // 안 바뀐 리비전이 쌓이고 "수정됨" 알림 대상이 늘어난다. 다만 형제 순서는 본문과 무관하게
             // 바뀔 수 있어(checksum은 id+버전이다) 순번만 따로 맞춘다.
             pageWriter.resequence(actorId, existingPageId, work.siblingOrder());
+            if (blobs.hasOpen(work.jobId(), work.itemId())) {
+                // 첨부 재시도(blobs/retry) — 문서는 그대로 두고(새 리비전 없음) 남은 첨부만 올려 본문 참조를 고친다.
+                MigrationLinkResolver.Context retryContext = new MigrationLinkResolver.Context(work.provider(),
+                        work.sourceInstanceId(), source == null ? null : source.getBaseUrl(),
+                        work.targetSpaceId(), actorId, false);
+                MigrationLinkRewriter.Result relinked =
+                        linkRewriter.rewriteSourceLinks(rendered.markdown(), retryContext);
+                issues.addAll(relinked.issues());
+                payloads.write(work.itemId(), MigrationPayloadKind.MARKDOWN, relinked.markdown());
+                issues.addAll(attachBody(work, existingPageId, relinked.markdown()));
+            }
             return MigrationStageOutcome.page(existingPageId, issues);
         }
 

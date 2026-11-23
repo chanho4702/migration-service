@@ -28,6 +28,7 @@ import java.util.List;
  */
 @Service
 @RequiredArgsConstructor
+@lombok.extern.slf4j.Slf4j
 public class MigrationRecoveryService {
 
     private final MigrationJobService jobs;
@@ -83,6 +84,8 @@ public class MigrationRecoveryService {
             locked.reopen();
             jobRepository.saveAndFlush(locked);
         }
+        log.info("event=migration.retry kind=items actor={} jobId={} selector={} affected={}", userId, jobId,
+                describe(selection), affected);
         return new MigrationItemsAffected(affected, locked.getStatus().name());
     }
 
@@ -133,6 +136,8 @@ public class MigrationRecoveryService {
                 jobRepository.saveAndFlush(locked);
             }
         }
+        log.info("event=migration.skip kind=items actor={} jobId={} selector={} affected={}", userId, jobId,
+                describe(selection), affected);
         return new MigrationItemsAffected(affected, locked.getStatus().name());
     }
 
@@ -211,6 +216,12 @@ public class MigrationRecoveryService {
         }
         sql.append(" ORDER BY id LIMIT 100000");
         return jdbc.queryForList(sql.toString(), Long.class, args.toArray());
+    }
+
+    private static String describe(MigrationItemSelection selection) {
+        return "ids=" + (selection.ids() == null ? 0 : selection.ids().size())
+                + (selection.filter() == null ? "" : ",code=" + selection.filter().code() + ",status="
+                + selection.filter().status());
     }
 
     private static boolean needsSecret(MigrationJob job) {

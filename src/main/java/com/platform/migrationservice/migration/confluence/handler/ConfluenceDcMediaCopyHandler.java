@@ -111,9 +111,10 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
         if (work.dryRun()) {
             return MigrationStageOutcome.ok(plan(files));
         }
-        if (alreadyImported(work)) {
+        if (alreadyImported(work) && !blobs.hasOpen(work.jobId(), work.itemId())) {
             // 이 원본은 같은 상태로 이미 옮겨져 있다. RESOLVE도 손대지 않을 문서이므로 여기서 파일을
             // 다시 받으면 남의 서버를 헛되이 긁고 저장소에 고아 객체만 쌓인다.
+            // (열린 첨부가 있으면 — 첨부 재시도 — 받는다. 끝난 첨부는 원장이 건너뛴다.)
             return MigrationStageOutcome.ok();
         }
         return copy(work, snapshotPayload, snapshot, files);

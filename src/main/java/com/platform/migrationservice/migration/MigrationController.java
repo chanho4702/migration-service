@@ -61,6 +61,7 @@ public class MigrationController {
     private final MigrationJobStatusService statuses;
     private final MigrationSourceService sourcesService;
     private final MigrationRecoveryService recovery;
+    private final MigrationBlobRetryService blobRetry;
     private final com.platform.migrationservice.migration.delta.MigrationDeltaService delta;
 
     @Operation(summary = "데드레터 항목을 다시 돌린다 — 끝난 작업이면 다시 연다")
@@ -69,6 +70,17 @@ public class MigrationController {
     public MigrationItemsAffected retryItems(@AuthenticationPrincipal Jwt jwt, @PathVariable long jobId,
                                              @Valid @RequestBody MigrationItemSelection req) {
         return recovery.retry(userId(jwt), jobId, req);
+    }
+
+    @Operation(summary = "데드레터 첨부를 다시 돌린다 — 그 문서를 원본부터 다시 처리한다(끝난 첨부는 건너뛴다)")
+    @ApiFailures("409")
+    @PostMapping("/{jobId}/blobs/retry")
+    public org.springframework.http.ResponseEntity<com.platform.migrationservice.migration.dto.MigrationBlobRetryResponse>
+            retryBlobs(@AuthenticationPrincipal Jwt jwt, @PathVariable long jobId,
+                       @Valid @RequestBody com.platform.migrationservice.migration.dto.MigrationBlobRetryRequest req) {
+        var result = blobRetry.retry(userId(jwt), jobId, req);
+        return org.springframework.http.ResponseEntity.status(result.accepted() ? HttpStatus.ACCEPTED : HttpStatus.OK)
+                .body(result);
     }
 
     @Operation(summary = "항목을 사유와 함께 건너뛴다(승인된 손실)")

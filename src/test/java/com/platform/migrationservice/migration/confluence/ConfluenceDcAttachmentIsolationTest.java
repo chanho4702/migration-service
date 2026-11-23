@@ -1,6 +1,9 @@
 package com.platform.migrationservice.migration.confluence;
 
 import com.platform.migrationservice.migration.MigrationJobService;
+import com.platform.migrationservice.migration.MigrationRecoveryService;
+import com.platform.migrationservice.migration.dto.MigrationBlobRetryRequest;
+import com.platform.migrationservice.migration.dto.MigrationBlobRetryResponse;
 import com.platform.migrationservice.migration.blob.BlobSource;
 import com.platform.migrationservice.migration.blob.BlobSourceOpener;
 import com.platform.migrationservice.migration.blob.BlobTransferPort;
@@ -41,13 +44,14 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * 첨부 하나의 예상 밖 예외가 문서 손실로 번지지 않는다(리뷰 반영) — blob 단위 재시도·데드레터, 끝난 첨부는 다시
  * 열지도 올리지도 않고 본문도 한 번만 고친다. 한글 파일명 첨부는 멱등 키가 접혀 끝까지 간다.
  */
 @SpringBootTest(properties = {"platform.migration.dc.history-versions=0", "platform.migration.worker.max-attempts=3",
-        "platform.migration.worker.retry-backoff=PT0S"})
+        "platform.migration.worker.retry-backoff=PT0S", "platform.migration.blob-retry.batch-size=1"})
 @ActiveProfiles("test")
 class ConfluenceDcAttachmentIsolationTest extends WikiImportTestSupport {
 
@@ -106,12 +110,14 @@ class ConfluenceDcAttachmentIsolationTest extends WikiImportTestSupport {
     @Autowired JdbcTemplate jdbc;
     @Autowired MigrationWorker worker;
     @Autowired MigrationJobService migrations;
+    @Autowired MigrationRecoveryService recovery;
     @Autowired ConfluenceDcDiscoveryService discovery;
     @Autowired MigrationJobRepository jobs;
     @Autowired MigrationSourceRepository sources;
     @Autowired FakePermissionClient permissions;
     @Autowired FakeMigrationPrincipalResolver principals;
     @Autowired WikiUploadClient uploads;
+    @Autowired com.platform.migrationservice.migration.MigrationBlobRetryService blobRetry;
 
     private FakeConfluenceDcServer dc;
     private long spaceId;
@@ -178,6 +184,42 @@ class ConfluenceDcAttachmentIsolationTest extends WikiImportTestSupport {
         assertThat(OPENS.get(KOREAN).get()).isEqualTo(3);
         assertThat(wiki.pageTitled("서비스 운영 가이드").attachments).extracting(a -> a.filename)
                 .containsExactlyInAnyOrder("a.png", "c.pdf");
+    }
+
+    @Test
+    void 데드레터_첨부를_되살리면_업로드가_끝나고_결말이_완료로_바뀌며_끝난_첨부는_다시_올리지_않는다() {
+        // 두 첨부가 계속 터진다 — 배치 크기 1이라 같은 문서의 첨부가 두 배치에 나뉜다(키셋 다중 배치).
+        FAILURES.put(KOREAN, new AtomicInteger(99));
+        FAILURES.put("c.pdf", new AtomicInteger(99));
+        MigrationJob job = run();
+        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus())
+                .isEqualTo(MigrationJobStatus.COMPLETED_WITH_WARNINGS);
+        int uploadsBefore = wiki.rawUploads.get();
+        FakeWikiImportServer.FakePage page = wiki.pageTitled("서비스 운영 가이드");
+        int revisionsBefore = page.revisions.size();
+
+        // 원본 장애가 풀렸다. 잡이 끝나며 원본 토큰은 파기됐으니 먼저 다시 넣는다.
+        FAILURES.clear();
+        assertThatThrownBy(() -> blobRetry.retry(ADMIN, job.getId(), new MigrationBlobRetryRequest(null, true, null)))
+                .hasMessageContaining("원본 자격증명");
+        recovery.replaceCredentials(ADMIN, job.getId(), "test-token");
+        MigrationBlobRetryResponse response = blobRetry.retry(ADMIN, job.getId(),
+                new MigrationBlobRetryRequest(null, null, BlobTransferPort.UNEXPECTED_FAILURE));
+
+        assertThat(response.accepted()).isFalse();
+        assertThat(response.affectedBlobs()).isEqualTo(2);
+        assertThat(response.affectedItems()).isEqualTo(1);
+        assertThat(response.jobStatus()).isEqualTo("RUNNING");
+        java.util.concurrent.atomic.AtomicLong tick = new java.util.concurrent.atomic.AtomicLong(100);
+        worker.drain(job.getId(), 500, () -> NOW.plusSeconds(3600 * tick.incrementAndGet()));
+
+        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus()).isEqualTo(MigrationJobStatus.COMPLETED);
+        assertThat(page.attachments).extracting(a -> a.filename).containsExactlyInAnyOrder("a.png", KOREAN, "c.pdf");
+        // 되살린 둘만 올라갔다 — 끝난 a.png는 원본도 다시 열지 않고 위키에도 다시 보내지 않았다.
+        assertThat(wiki.rawUploads.get() - uploadsBefore).isEqualTo(2);
+        assertThat(OPENS.get("a.png").get()).isEqualTo(1);
+        assertThat(page.revisions).hasSize(revisionsBefore);
+        assertThat(page.content).doesNotContain("attachment:");
     }
 
     private MigrationJob run() {

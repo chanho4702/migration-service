@@ -70,6 +70,18 @@ public class BlobLedger {
                 ROW, jobId, itemId);
     }
 
+    /**
+     * 이 문서에 아직 끝나지 않은 첨부가 있는가 — 첨부 재시도(blobs/retry)가 되돌린 행. 원본이 그대로라 문서를 다시
+     * 쓰지 않는 경로에서도 이 첨부들은 옮겨야 한다(문서 갱신·새 리비전 없이 첨부와 본문 참조만).
+     */
+    public boolean hasOpen(long jobId, long itemId) {
+        Boolean open = jdbc.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM migration_blob WHERE job_id = ? AND item_id = ?
+                                  AND status IN ('PENDING', 'RETRY_WAIT', 'DEFERRED', 'RUNNING'))
+                """, Boolean.class, jobId, itemId);
+        return Boolean.TRUE.equals(open);
+    }
+
     /** 스풀·1차 패스로 원본 바이트의 지문을 알았다. */
     public void markStaged(long jobId, long blobId, long size, String sha256, String mediaType) {
         jdbc.update("""
