@@ -91,6 +91,7 @@ public class FakeWikiImportServer {
         attachmentOrigins.clear();
         partLog.clear();
         rawUploads.set(0);
+        contentReplaces.set(0);
         uploadMode = "proxy";
         presignUnreachable = false;
         rawMaxBytes = 16L * 1024 * 1024;
@@ -398,7 +399,11 @@ public class FakeWikiImportServer {
                 + ",\"issues\":[]}");
     }
 
+    /** 본문 교체(PUT content) 호출 수 — 재시도가 본문을 중복으로 고치지 않는지 본다. */
+    public final java.util.concurrent.atomic.AtomicInteger contentReplaces = new java.util.concurrent.atomic.AtomicInteger();
+
     private void replaceContent(HttpExchange exchange, long pageId) throws IOException {
+        contentReplaces.incrementAndGet();
         FakePage page = pages.get(pageId);
         if (page == null) {
             respondError(exchange, 404, "문서를 찾을 수 없습니다: " + pageId);

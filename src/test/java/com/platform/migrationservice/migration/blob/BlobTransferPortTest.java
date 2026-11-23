@@ -33,12 +33,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * W2 통합 포트 — locator 종류로 opener를 골라 스테이징·업로드를 한 길로 태운다. 아카이브·노션·S3 opener가
  * 붙을 자리를 테스트 opener({@code SYNTH}, 한 번만 읽히는 스트림)로 검증한다.
  */
-@SpringBootTest
+@SpringBootTest(properties = "platform.migration.worker.max-attempts=3")
 @ActiveProfiles("test")
 class BlobTransferPortTest extends WikiImportTestSupport {
 
     private static final long ACTOR = 7L;
     static final AtomicInteger OPENS = new AtomicInteger();
+    static final AtomicInteger BOOMS = new AtomicInteger();
 
     @TestConfiguration
     static class SynthOpenerConfig {
@@ -69,9 +70,37 @@ class BlobTransferPortTest extends WikiImportTestSupport {
                 }
             };
         }
+
+        /** 읽을 때마다 예상 밖 예외(NPE·SDK 오류 대역). */
+        @Bean
+        BlobSourceOpener boomOpener() {
+            return new BlobSourceOpener() {
+                @Override
+                public String kind() {
+                    return "BOOM";
+                }
+
+                @Override
+                public BlobSource open(Context context) {
+                    return new BlobSource() {
+                        @Override
+                        public InputStream open(long offset) {
+                            BOOMS.incrementAndGet();
+                            throw new IllegalStateException("원본 SDK가 터졌다");
+                        }
+
+                        @Override
+                        public boolean repeatable() {
+                            return false;
+                        }
+                    };
+                }
+            };
+        }
     }
 
     @Autowired JdbcTemplate jdbc;
+    @Autowired BlobTransferService transfer;
     @Autowired BlobTransferPort port;
     @Autowired BlobLedger blobs;
     @Autowired WikiUploadClient uploads;
@@ -88,6 +117,7 @@ class BlobTransferPortTest extends WikiImportTestSupport {
         wiki.reset();
         uploads.forgetInfo();
         OPENS.set(0);
+        BOOMS.set(0);
         long space = wiki.putSpace("대상");
         pageId = wiki.putPage(space, "문서", "본문");
         job = jobs.save(MigrationJob.create(MigrationProvider.NOTION, "ws-1", space, ACTOR, MigrationJobMode.IMPORT));
@@ -137,8 +167,46 @@ class BlobTransferPortTest extends WikiImportTestSupport {
             public String kind() { return "x"; }
             public BlobSource open(Context c) { return null; }
         };
-        assertThatThrownBy(() -> new BlobTransferPort(null, null, null, null, null, List.of(a, b)))
+        assertThatThrownBy(() -> new BlobTransferPort(null, null, null, null, null, null, List.of(a, b)))
                 .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void 예상_밖_예외는_첨부_단위로_세어_상한_전에는_대기_재시도이고_상한이면_그_첨부만_데드레터다() {
+        long blobId = register("boom.bin", "{\"kind\":\"BOOM\"}", 100);
+
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            assertThatThrownBy(() -> port.stage(job.getId(), blobId)).isInstanceOf(MigrationStageException.class)
+                    .satisfies(e -> {
+                        MigrationStageException failure = (MigrationStageException) e;
+                        // DEFERRED는 문서 항목의 시도 수를 쓰지 않는다 — 첨부 하나 때문에 문서가 데드레터로 가지 않는다.
+                        assertThat(failure.getKind()).isEqualTo(MigrationStageException.Kind.DEFERRED);
+                        assertThat(failure.getCode()).isEqualTo(BlobTransferPort.UNEXPECTED_RETRY);
+                    });
+        }
+        assertThatThrownBy(() -> port.stage(job.getId(), blobId)).isInstanceOf(MigrationStageException.class)
+                .satisfies(e -> {
+                    assertThat(((MigrationStageException) e).getKind()).isEqualTo(MigrationStageException.Kind.PERMANENT);
+                    assertThat(((MigrationStageException) e).getCode()).isEqualTo(BlobTransferPort.UNEXPECTED_FAILURE);
+                });
+        BlobLedger.BlobRow row = blobs.find(job.getId(), blobId).orElseThrow();
+        assertThat(row.status()).isEqualTo("DEAD_LETTER");
+        assertThat(BOOMS.get()).isEqualTo(3);
+    }
+
+    @Test
+    void 헤더_규칙을_어긴_멱등_키는_재시도하지_않는_실패다() {
+        long size = 1024;
+        long blobId = register("k.bin", "{\"kind\":\"SYNTH\",\"seed\":3,\"size\":" + size + "}", size);
+        BlobTransferService.Staged staged = port.stage(job.getId(), blobId);
+
+        assertThatThrownBy(() -> transfer.upload(job.getId(), blobId, ACTOR, pageId, "notion:ws-1:file:한글", "k.bin",
+                staged, null, false)).isInstanceOf(MigrationStageException.class)
+                .satisfies(e -> {
+                    assertThat(((MigrationStageException) e).isRetryable()).isFalse();
+                    assertThat(((MigrationStageException) e).getCode())
+                            .isEqualTo(com.platform.migrationservice.wiki.WikiUploadClient.INVALID_IMPORT_KEY);
+                });
     }
 
     private long register(String filename, String locator, long size) {

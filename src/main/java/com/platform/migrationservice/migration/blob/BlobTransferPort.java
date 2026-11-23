@@ -24,20 +24,29 @@ import java.util.Map;
  * 남았으면 원본을 다시 읽지 않는다. 스풀이 사라졌으면 locator로 원본을 다시 연다.
  */
 @Component
+@lombok.extern.slf4j.Slf4j
 public class BlobTransferPort {
 
     public static final String UNSUPPORTED = "BLOB_SOURCE_UNSUPPORTED";
     public static final String MISSING = "BLOB_NOT_REGISTERED";
+    /** 예상 밖 예외 — 상한 전에는 이 코드로 대기 재시도(문서 시도 수 미소모). */
+    public static final String UNEXPECTED_RETRY = "ATTACHMENT_UNEXPECTED_RETRY";
+    /** 예상 밖 예외가 상한까지 반복됐다 — 그 첨부만 데드레터. */
+    public static final String UNEXPECTED_FAILURE = "ATTACHMENT_UNEXPECTED_FAILURE";
 
     private final BlobTransferService transfer;
     private final BlobLedger ledger;
     private final MigrationJobRepository jobs;
     private final MigrationSourceRepository sources;
     private final ObjectMapper json;
+    private final com.platform.migrationservice.migration.worker.MigrationWorkerProperties worker;
     private final Map<String, BlobSourceOpener> openers = new HashMap<>();
 
     public BlobTransferPort(BlobTransferService transfer, BlobLedger ledger, MigrationJobRepository jobs,
-                            MigrationSourceRepository sources, ObjectMapper json, List<BlobSourceOpener> openers) {
+                            MigrationSourceRepository sources, ObjectMapper json,
+                            com.platform.migrationservice.migration.worker.MigrationWorkerProperties worker,
+                            List<BlobSourceOpener> openers) {
+        this.worker = worker;
         this.transfer = transfer;
         this.ledger = ledger;
         this.jobs = jobs;
@@ -55,13 +64,20 @@ public class BlobTransferPort {
 
     /** 원본을 읽어 지문(·스풀)을 남긴다. */
     public BlobTransferService.Staged stage(long jobId, long blobId) {
-        BlobLedger.BlobRow row = row(jobId, blobId);
-        return transfer.stage(jobId, blobId, open(row), row.declaredSize());
+        return isolated(jobId, blobId, () -> {
+            BlobLedger.BlobRow row = row(jobId, blobId);
+            return transfer.stage(jobId, blobId, open(row), row.declaredSize());
+        });
     }
 
     /** 문서에 첨부를 확정한다. 아직 스테이징하지 않았거나 스풀이 사라졌으면 먼저 스테이징한다. */
     public BlobTransferService.Uploaded upload(long jobId, long blobId, long actorId, long pageId, String importKey,
                                                boolean deferIndexing) {
+        return isolated(jobId, blobId, () -> doUpload(jobId, blobId, actorId, pageId, importKey, deferIndexing));
+    }
+
+    private BlobTransferService.Uploaded doUpload(long jobId, long blobId, long actorId, long pageId, String importKey,
+                                                  boolean deferIndexing) {
         BlobLedger.BlobRow row = row(jobId, blobId);
         if (row.completed()) {
             return new BlobTransferService.Uploaded(row.targetAttachmentId(), row.inlineUrl(), row.downloadUrl(),
@@ -77,6 +93,36 @@ public class BlobTransferPort {
     public BlobTransferService.Uploaded transfer(long jobId, long blobId, long actorId, long pageId, String importKey,
                                                  boolean deferIndexing) {
         return upload(jobId, blobId, actorId, pageId, importKey, deferIndexing);
+    }
+
+    /**
+     * 첨부 경로의 예상 밖 예외(NPE·파서·SDK·헤더 값 오류 …)를 그 첨부 단위로 가둔다. MigrationStageException은 그대로
+     * 올린다(호출부가 분류대로 처리). 그 밖의 RuntimeException은 blob {@code retry_count}로 따로 센다 —
+     * 상한(max-attempts) 전이면 DEFERRED(문서 항목의 시도 수를 쓰지 않는 대기, 지수 백오프)로 올려 문서째 나중에
+     * 다시 돌고(끝난 첨부는 원장·스풀로 건너뛴다), 상한이면 그 첨부만 DEAD_LETTER로 닫고 PERMANENT를 던진다 —
+     * 호출부는 PERMANENT를 받으면 그 첨부를 경고로 남기고 문서를 계속 진행한다.
+     */
+    private <T> T isolated(long jobId, long blobId, java.util.function.Supplier<T> call) {
+        try {
+            return call.get();
+        } catch (MigrationStageException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            int attempts = ledger.countUnexpected(jobId, blobId, UNEXPECTED_RETRY);
+            log.error("첨부 전송 중 예상 밖 예외: job={} blob={} attempt={}", jobId, blobId, attempts, e);
+            if (attempts == 0 || attempts >= worker.maxAttempts()) {
+                ledger.deadLetter(jobId, blobId, UNEXPECTED_FAILURE, java.time.Instant.now());
+                throw MigrationStageException.permanent(UNEXPECTED_FAILURE);
+            }
+            throw MigrationStageException.deferred(UNEXPECTED_RETRY, backoff(attempts));
+        }
+    }
+
+    private java.time.Duration backoff(int attempts) {
+        java.time.Duration base = worker.retryBackoff();
+        java.time.Duration max = worker.retryBackoffMax();
+        java.time.Duration delay = base.multipliedBy(1L << Math.min(attempts - 1, 20));
+        return delay.compareTo(max) > 0 ? max : delay;
     }
 
     /** 이 locator를 열 전략이 있는가(발견기가 등록 전에 물어볼 수 있다). */

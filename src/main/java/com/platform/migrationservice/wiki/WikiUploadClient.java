@@ -43,6 +43,9 @@ import java.util.function.Supplier;
 @Slf4j
 public class WikiUploadClient {
 
+    /** 멱등 키가 헤더 규칙을 어겼다(엔진 버그 방어선 — 정상 경로는 ImportKeys가 접는다). */
+    public static final String INVALID_IMPORT_KEY = "WIKI_IMPORT_KEY_INVALID";
+
     public static final String CONFLICT = "WIKI_UPLOAD_CONFLICT";
     public static final String INTEGRITY = "WIKI_IMPORT_INTEGRITY";
     public static final String TOO_LARGE = "WIKI_IMPORT_TOO_LARGE";
@@ -310,6 +313,11 @@ public class WikiUploadClient {
             builder.header("X-Internal-Token", properties.internalToken());
         }
         if (importKey != null) {
+            // 헤더 규칙(출력 가능한 ASCII·200자, E-2.0)을 어긴 키는 HttpClient가 IllegalArgumentException을 던진다 —
+            // 그대로 두면 "예상 못 한 실패"로 재시도를 태운다. 다시 해도 같으므로 이 첨부만 비재시도로 끝낸다.
+            if (!com.platform.migrationservice.migration.ImportKeys.valid(importKey)) {
+                throw com.platform.migrationservice.migration.worker.MigrationStageException.permanent(INVALID_IMPORT_KEY);
+            }
             builder.header("X-Import-Key", importKey);
         }
         return builder;

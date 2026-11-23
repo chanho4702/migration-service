@@ -136,6 +136,22 @@ public class BlobLedger {
                 """, code, Timestamp.from(now), jobId, blobId);
     }
 
+    /**
+     * 첨부 단위의 예상 밖 실패를 센다(blob {@code retry_count}). 문서 항목의 시도 수와 따로 센다 — 첨부 하나 때문에
+     * 문서가 데드레터로 가지 않게.
+     *
+     * @return 늘어난 뒤의 횟수(행이 없거나 이미 끝났으면 0)
+     */
+    public int countUnexpected(long jobId, long blobId, String code) {
+        java.util.List<Integer> rows = jdbc.queryForList("""
+                UPDATE migration_blob SET retry_count = retry_count + 1, last_error_code = ?, updated_at = now(),
+                       lock_version = lock_version + 1
+                 WHERE job_id = ? AND id = ? AND status NOT IN ('COMPLETED', 'DEAD_LETTER', 'SKIPPED')
+                RETURNING retry_count
+                """, Integer.class, code, jobId, blobId);
+        return rows.isEmpty() ? 0 : rows.get(0);
+    }
+
     public void noteError(long jobId, long blobId, String code) {
         jdbc.update("UPDATE migration_blob SET last_error_code = ?, updated_at = now() WHERE job_id = ? AND id = ?",
                 code, jobId, blobId);

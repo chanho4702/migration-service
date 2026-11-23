@@ -255,14 +255,14 @@ public class MigrationWorkerService {
         if (snapshot.active() > 0) {
             return Optional.empty();
         }
-        // 첨부 하나의 실패(상한 초과·원본 없음)는 문서 경고로 이미 남는다 — 잡 결말은 문서 데드레터로만 가른다.
-        // (승인된 손실 = COMPLETED_WITH_WARNINGS 판정은 W5.)
+        // 결말(11-23 확정): 문서 데드레터 → FAILED. 건너뛴 문서(승인된 손실) 또는 옮기지 못한 첨부(blob 데드레터)
+        // → COMPLETED_WITH_WARNINGS — 첨부 손실이 COMPLETED 뒤에 숨지 않게. 첨부는 POST /blobs/retry로 되살린다.
         long dead = snapshot.count("PAGE", MigrationItemStatus.DEAD_LETTER);
         long skipped = snapshot.count("PAGE", MigrationItemStatus.SKIPPED);
+        long deadBlobs = snapshot.count("BLOB", MigrationItemStatus.DEAD_LETTER);
         if (dead > 0) {
             job.fail(now);
-        } else if (skipped > 0) {
-            // 관리자가 사유와 함께 건너뛴 항목 = 승인된 손실(W5, §C-7).
+        } else if (skipped > 0 || deadBlobs > 0) {
             job.completeWithWarnings(now);
         } else {
             job.complete(now);

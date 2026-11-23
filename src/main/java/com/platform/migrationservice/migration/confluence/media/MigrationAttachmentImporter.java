@@ -2,7 +2,6 @@ package com.platform.migrationservice.migration.confluence.media;
 
 import com.platform.migrationservice.migration.blob.BlobLedger;
 import com.platform.migrationservice.migration.blob.BlobTransferService;
-import com.platform.migrationservice.migration.blob.FileBlobSource;
 import com.platform.migrationservice.migration.worker.MigrationStageWork;
 import java.nio.file.Files;
 import java.time.Instant;
@@ -51,6 +50,7 @@ public class MigrationAttachmentImporter {
     private final MigrationPayloadStore payloads;
     private final MigrationMediaStaging staging;
     private final BlobTransferService transfer;
+    private final com.platform.migrationservice.migration.blob.BlobTransferPort port;
     private final BlobLedger blobs;
     private final WikiImportApi wiki;
     private final ObjectMapper objectMapper;
@@ -84,10 +84,9 @@ public class MigrationAttachmentImporter {
                 continue;
             }
             try {
-                BlobTransferService.Staged staged = new BlobTransferService.Staged(entry.size(), entry.checksum(),
-                        entry.contentType(), done ? null : spool);
-                BlobTransferService.Uploaded uploaded = transfer.upload(work.jobId(), entry.blobId(), actorId, pageId,
-                        importKey(work, entry), entry.filename(), staged, new FileBlobSource(spool), false);
+                // 통합 포트 — 예상 밖 예외를 이 첨부 단위로 가두고(blob 재시도·데드레터), 끝난 첨부는 원장 결과를 돌려준다.
+                BlobTransferService.Uploaded uploaded = port.upload(work.jobId(), entry.blobId(), actorId, pageId,
+                        importKey(work, entry), false);
                 byFilename.put(entry.filename(), new Registered.Entry(uploaded.attachmentId(),
                         uploaded.inlineUrl(), uploaded.downloadUrl(), entry.contentType()));
             } catch (MigrationStageException exception) {
@@ -133,6 +132,11 @@ public class MigrationAttachmentImporter {
             if (WikiImportCodes.UNAVAILABLE.equals(exception.getCode())) {
                 throw exception;
             }
+            issues.add(MigrationStageIssue.warning(ConfluenceDcIssues.ATTACHMENT_NOT_COPIED,
+                    "attachment:" + entry.filename()));
+        } catch (RuntimeException exception) {
+            // 옛 multipart 경로는 blob 원장이 없어 따로 셀 곳이 없다 — 이 첨부만 경고로 남기고 문서는 계속 간다.
+            log.error("옛 첨부 업로드 중 예상 밖 예외: page={} file={}", pageId, entry.filename(), exception);
             issues.add(MigrationStageIssue.warning(ConfluenceDcIssues.ATTACHMENT_NOT_COPIED,
                     "attachment:" + entry.filename()));
         }
