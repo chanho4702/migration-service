@@ -71,7 +71,7 @@ public final class ConfluenceArchiveIndexer {
     /** 색인을 만들거나(필요하면) 기존 색인을 연다. */
     public ConfluenceArchiveIndex buildOrOpen(ArchiveSource source, Path workDir) {
         ArchiveLayout layout = ArchiveLayout.detect(source);
-        String fingerprint = layout.entities().name() + ":" + layout.entities().size() + ":"
+        String fingerprint = source.label() + "|" + layout.entities().name() + ":" + layout.entities().size() + ":"
                 + layout.entities().crc() + ":" + layout.entities().handle();
         try {
             Files.createDirectories(workDir);

@@ -18,4 +18,6 @@ public final class ConfluenceArchiveIssues {
     public static final String BLOB_ORPHANED = "ARCHIVE_BLOB_ORPHANED";
     /** 스페이스 매핑에 없는 스페이스의 문서는 발견하지 않았다(사이트 내보내기). */
     public static final String SPACE_NOT_MAPPED = "ARCHIVE_SPACE_NOT_MAPPED";
+    /** 스페이스 매핑의 "새로 만들기"를 처리할 위키 클라이언트가 아직 없다(W3 스페이스 생성 연결 전). */
+    public static final String SPACE_CREATE_UNSUPPORTED = "ARCHIVE_SPACE_CREATE_UNSUPPORTED";
 }

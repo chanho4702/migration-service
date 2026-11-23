@@ -19,6 +19,14 @@ public interface RangeReader extends AutoCloseable {
     /** position부터 len 바이트를 정확히 채운다. 끝을 넘으면 IOException. */
     void readFully(long position, byte[] target, int offset, int len) throws IOException;
 
+    /**
+     * 객체 버전 지문(S3는 ETag). 크기와 함께 색인 재빌드 판단에 쓴다. 모르면 null.
+     * {@link #length()}를 먼저 부른 뒤에 값이 있다.
+     */
+    default String versionTag() {
+        return null;
+    }
+
     /** 로그용 이름(`s3://bucket/key`). 서명·자격증명을 담지 않는다. */
     String label();
 

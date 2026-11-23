@@ -29,6 +29,7 @@ public final class S3RangeReader implements RangeReader {
     private final String bucket;
     private final String key;
     private long length = -1;
+    private String etag;
 
     public S3RangeReader(S3Client client, boolean ownsClient, String bucket, String key) {
         this.client = client;
@@ -41,8 +42,9 @@ public final class S3RangeReader implements RangeReader {
     public synchronized long length() throws IOException {
         if (length < 0) {
             try {
-                length = client.headObject(HeadObjectRequest.builder().bucket(bucket).key(key).build())
-                        .contentLength();
+                var head = client.headObject(HeadObjectRequest.builder().bucket(bucket).key(key).build());
+                length = head.contentLength();
+                etag = head.eTag();
             } catch (NoSuchKeyException e) {
                 throw new FileNotFoundException(label());
             } catch (S3Exception e) {
@@ -55,6 +57,12 @@ public final class S3RangeReader implements RangeReader {
             }
         }
         return length;
+    }
+
+    /** HEAD의 ETag(따옴표 포함 원문). {@link #length()} 뒤에 값이 있다. */
+    @Override
+    public synchronized String versionTag() {
+        return etag;
     }
 
     @Override

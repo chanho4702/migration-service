@@ -56,6 +56,12 @@ public class ConfluenceArchiveStageHandlers {
     }
 
     @Bean
+    @ConditionalOnMissingBean(ArchiveSpaceProvisioner.class)
+    ArchiveSpaceProvisioner archiveSpaceProvisioner() {
+        return new ArchiveSpaceProvisioner.Unsupported();
+    }
+
+    @Bean
     @ConditionalOnMissingBean(ConfluenceArchiveBlobTransferPort.class)
     ConfluenceArchiveBlobTransferPort confluenceArchiveBlobTransferPort() {
         return new ConfluenceArchiveBlobTransferPort.Pending();
@@ -103,13 +109,27 @@ public class ConfluenceArchiveStageHandlers {
     }
 
     @Bean
-    MigrationStageHandler confluenceArchiveResolveHandler(ConfluenceDcResolveHandler dc) {
+    MigrationStageHandler confluenceArchiveResolveHandler(ConfluenceDcResolveHandler dc, ArchiveSpaceTargets spaces,
+                                                          MigrationPayloadStore payloads, ObjectMapper objectMapper) {
         return new Handler(MigrationStage.RESOLVE) {
             @Override
             public MigrationStageOutcome handle(MigrationStageWork work) {
-                return dc.handle(asDcNamespace(work));
+                // 사이트 내보내기: 문서의 원본 스페이스 → 매핑된 대상 스페이스로 나눠 넣는다(매핑이 없으면 잡 대상).
+                String spaceKey = sourceSpaceKey(work, payloads, objectMapper);
+                long target = spaces.targetFor(work, spaceKey);
+                return dc.handle(asDcNamespace(ArchiveSpaceTargets.withTargetSpace(work, target)));
             }
         };
+    }
+
+    private static String sourceSpaceKey(MigrationStageWork work, MigrationPayloadStore payloads,
+                                         ObjectMapper objectMapper) {
+        try {
+            return objectMapper.readTree(payloads.require(work.itemId(), MigrationPayloadKind.SNAPSHOT).body())
+                    .path("content").path("space").path("key").asText("");
+        } catch (JsonProcessingException e) {
+            throw MigrationStageException.permanent(ConfluenceDcIssues.SNAPSHOT_INVALID);
+        }
     }
 
     @Bean

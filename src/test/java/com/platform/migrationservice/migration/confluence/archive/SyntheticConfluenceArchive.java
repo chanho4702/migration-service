@@ -46,6 +46,9 @@ public final class SyntheticConfluenceArchive {
          * fileName/attachmentVersion, 댓글 owner, 제한 userName. legacyAttachmentFields도 함께 켠다.
          */
         public boolean legacy = false;
+        /** 0보다 크면 이 인덱스부터의 페이지는 두 번째 스페이스(키 {@link #secondSpaceKey})의 별도 트리다(사이트 내보내기). */
+        public int secondSpaceFrom = 0;
+        public String secondSpaceKey = "OPS";
         public String prefix = "";
         public Zip64Mode zip64 = Zip64Mode.AsNeeded;
         /** 첨부 엔트리를 빼먹을 페이지 인덱스(-1이면 없음) — 엔트리 누락 검증용. */
@@ -205,6 +208,12 @@ public final class SyntheticConfluenceArchive {
                 }
             }
 
+            if (o.secondSpaceFrom > 0) {
+                obj(w, "Space", "com.atlassian.confluence.spaces", "id", Long.toString(SPACE_ID + 1));
+                text(w, "name", "Operations");
+                text(w, "key", o.secondSpaceKey);
+                w.writeEndElement();
+            }
             obj(w, "Space", "com.atlassian.confluence.spaces", "id", Long.toString(SPACE_ID));
             text(w, "name", "Engineering");
             text(w, "key", o.spaceKey);
@@ -230,7 +239,7 @@ public final class SyntheticConfluenceArchive {
             for (int i = 0; i < o.pages; i++) {
                 long pid = pageId(i);
                 String user = USER_KEYS[i % USER_KEYS.length];
-                page(w, o, pid, i, current, null, i == 0 ? null : pageId((i - 1) / o.fanout), user);
+                page(w, o, pid, i, current, null, parentOf(o, i), user);
                 if (i >= 3) {
                     body(w, bodyId(pid), "Page", pid, pageBody(i));
                 }
@@ -298,6 +307,17 @@ public final class SyntheticConfluenceArchive {
         }
     }
 
+    /** 페이지 i의 부모 id(스페이스마다 따로 트리). 루트면 null. */
+    public static Long parentOf(Options o, int i) {
+        int base = o.secondSpaceFrom > 0 && i >= o.secondSpaceFrom ? o.secondSpaceFrom : 0;
+        int j = i - base;
+        return j == 0 ? null : pageId(base + (j - 1) / o.fanout);
+    }
+
+    public static String spaceKeyOf(Options o, int i) {
+        return o.secondSpaceFrom > 0 && i >= o.secondSpaceFrom ? o.secondSpaceKey : o.spaceKey;
+    }
+
     public static String pageBody(int i) {
         return "<h1>Page " + i + "</h1><p>본문 <strong>" + i + "</strong></p>";
     }
@@ -344,7 +364,8 @@ public final class SyntheticConfluenceArchive {
             }
         }
         text(w, "contentStatus", "current");
-        ref(w, "space", "Space", "com.atlassian.confluence.spaces", "id", Long.toString(SPACE_ID));
+        ref(w, "space", "Space", "com.atlassian.confluence.spaces", "id",
+                Long.toString(o.secondSpaceFrom > 0 && i >= o.secondSpaceFrom ? SPACE_ID + 1 : SPACE_ID));
         if (parent != null) {
             ref(w, "parent", "Page", "com.atlassian.confluence.pages", "id", Long.toString(parent));
         }

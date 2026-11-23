@@ -86,7 +86,9 @@ public final class ZipArchiveSource implements ArchiveSource {
             Path indexFile = workDir.resolve("zip-entries.idx");
             Path marker = workDir.resolve("zip-entries.properties");
             Path shallowFile = workDir.resolve("zip-shallow.txt");
-            String fingerprint = channel.size() + ":" + directory.offset + ":" + directory.size + ":" + directory.entries;
+            // 위치(label)도 지문에 넣는다 — 작업 디렉터리가 재사용돼도(잡 id 재사용·다른 원본) 남의 색인을 집지 않게.
+            String fingerprint = label + ":" + channel.size() + ":" + directory.offset + ":" + directory.size + ":"
+                    + directory.entries;
             if (!reusable(marker, fingerprint) || !Files.exists(indexFile) || !Files.exists(shallowFile)) {
                 List<String> shallow = scan(directory, indexFile);
                 Files.write(shallowFile, shallow, StandardCharsets.UTF_8);
