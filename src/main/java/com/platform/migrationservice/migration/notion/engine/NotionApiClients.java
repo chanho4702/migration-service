@@ -6,6 +6,8 @@ import com.platform.migrationservice.migration.model.MigrationJobOptions;
 import com.platform.migrationservice.migration.model.MigrationSource;
 import com.platform.migrationservice.migration.notion.api.NotionApiClient;
 import com.platform.migrationservice.migration.notion.api.NotionApiSettings;
+import com.platform.migrationservice.migration.notion.api.NotionFileDownloader;
+import com.platform.migrationservice.migration.notion.api.NotionFileSourceResolver;
 import com.platform.migrationservice.migration.notion.api.NotionRequestBudget;
 import com.platform.migrationservice.migration.ratelimit.SourceRateLimiter;
 import com.platform.migrationservice.migration.worker.MigrationStageException;
@@ -13,6 +15,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.net.URI;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -31,12 +34,38 @@ public class NotionApiClients {
     private final SourceRateLimiter limiter;
     private final ObjectMapper objectMapper;
     private final URI baseUrl;
+    private final List<String> fileHosts;
+
+    /** 노션 파일(서명 URL) 다운로드 예산 — API 예산과 따로(기획 §C-5: 20 rps). */
+    public static final double FILE_BUDGET = 20.0;
 
     public NotionApiClients(SourceRateLimiter limiter, ObjectMapper objectMapper,
-                            @Value("${platform.migration.notion.base-url:https://api.notion.com}") String baseUrl) {
+                            @Value("${platform.migration.notion.base-url:https://api.notion.com}") String baseUrl,
+                            @Value("${platform.migration.notion.extra-file-hosts:}") List<String> extraFileHosts) {
         this.limiter = limiter;
         this.objectMapper = objectMapper;
         this.baseUrl = URI.create(baseUrl);
+        List<String> hosts = new ArrayList<>(NotionApiSettings.DEFAULT_FILE_HOSTS);
+        if (extraFileHosts != null) {
+            extraFileHosts.stream().map(String::trim).filter(host -> !host.isEmpty()).forEach(hosts::add);
+        }
+        this.fileHosts = List.copyOf(hosts);
+    }
+
+    /** 파일 예산 키 — 같은 워크스페이스의 파일 다운로드가 함께 쓴다(X-6 권장 형식). */
+    public static String fileSourceRef(String sourceInstanceId) {
+        return "notion-file:" + sourceInstanceId;
+    }
+
+    /**
+     * 위치 → 지금 유효한 URL로 받는 다운로더. URL은 열 때마다 블록·속성을 다시 조회해 얻는다(1시간 만료 —
+     * 원장에는 위치만 있다). 호스트는 노션 S3 허용 목록만(SSRF 규칙의 유일한 예외).
+     */
+    public NotionFileDownloader fileDownloader(MigrationSource source, String sourceInstanceId, double apiBudget) {
+        NotionApiClient client = client(source, sourceInstanceId, apiBudget);
+        return new NotionFileDownloader(new NotionFileSourceResolver.Api(client),
+                new LedgerBudget(limiter, fileSourceRef(sourceInstanceId), FILE_BUDGET), fileHosts,
+                Duration.ofMinutes(10), Clock.systemUTC());
     }
 
     /** 원본 단위 예산 키 — 같은 워크스페이스를 보는 잡이 함께 쓴다(X-6 권장 형식). */

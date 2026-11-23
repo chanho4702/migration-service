@@ -61,6 +61,7 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
     private static final long ADMIN = 11L;
     private static final Instant NOW = Instant.parse("2026-11-23T00:00:00Z");
     private static final FakeNotionServer NOTION = start();
+    private static final byte[] IMAGE = {(byte) 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4};
 
     private static FakeNotionServer start() {
         try {
@@ -73,6 +74,8 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
     @DynamicPropertySource
     static void notionProperties(DynamicPropertyRegistry registry) {
         registry.add("platform.migration.notion.base-url", NOTION::baseUrl);
+        // 가짜 서버의 서명 URL은 http://127.0.0.1 — 테스트에서만 허용 호스트에 더한다
+        registry.add("platform.migration.notion.extra-file-hosts", () -> "127.0.0.1");
     }
 
     @Autowired JdbcTemplate jdbc;
@@ -121,11 +124,11 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
 
         assertThat(jdbc.queryForList("SELECT status || ':' || stage || ':' || coalesce(last_error_code, '-') "
                 + "FROM migration_item WHERE job_id = ? AND status <> 'COMPLETED'", String.class, job.getId())).isEmpty();
-        // 문서 항목은 전부 끝났지만 첨부 blob이 전송 대기(W2 전)라 잡은 마감되지 않는다 — 첨부 빠진 잡을
-        // COMPLETED로 보이지 않게 하는 원장 규칙 그대로다
-        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus()).isEqualTo(MigrationJobStatus.RUNNING);
-        assertThat(jdbc.queryForObject("SELECT count(*) FROM migration_blob WHERE job_id = ? AND status = 'PENDING'",
-                Integer.class, job.getId())).isEqualTo((int) expected.assetCount());
+        // 첨부까지 W2 경로로 위키에 확정돼 잡이 마감된다
+        assertThat(jdbc.queryForList("SELECT status || ':' || coalesce(last_error_code, '-') FROM migration_blob "
+                + "WHERE job_id = ? AND status <> 'COMPLETED'", String.class, job.getId())).isEmpty();
+        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus())
+                .isIn(MigrationJobStatus.COMPLETED, MigrationJobStatus.COMPLETED_WITH_WARNINGS);
         assertThat(items.findByJobIdAndStatusOrderByIdAsc(job.getId(), MigrationItemStatus.DEAD_LETTER)).isEmpty();
         assertThat(wiki.pageCount()).isEqualTo((int) expected.pageCount());
 
@@ -142,14 +145,19 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
         String bodies = String.join("\n", wiki.pages().stream().map(page -> page.content).toList());
         assertThat(bodies).contains(":::details[접힌 내용]").contains("::::columns")
                 .contains(":::properties").contains("| 이름 | 상태 |").contains("](notion-page:");
-        // 첨부는 위치만 원장에 — 바이트 전송(W2) 전에는 PENDING이고 본문은 "이관되지 않은 요소"로 남는다
+        // 첨부: 원장에는 zip 좌표, 위키에는 바이트(sha256 대조), 본문 참조는 위키가 준 주소로 바뀌었다
         Integer blobs = jdbc.queryForObject("SELECT count(*) FROM migration_blob WHERE job_id = ?", Integer.class,
                 job.getId());
         assertThat(blobs).isEqualTo((int) expected.assetCount());
         String locator = jdbc.queryForObject("SELECT source_locator FROM migration_blob WHERE job_id = ? LIMIT 1",
                 String.class, job.getId());
         assertThat(json.readTree(locator).path("locator").asText()).startsWith("notion-export:p=");
-        assertThat(issueCodes(job.getId())).contains("NOTION_MEDIA_TRANSFER_PENDING", "NOTION_MEDIA_NOT_COPIED");
+        List<String> uploaded = wiki.pages().stream().flatMap(page -> page.attachments.stream())
+                .map(attachment -> attachment.checksum).toList();
+        assertThat(uploaded).containsExactlyInAnyOrderElementsOf(expected.assets().values());
+        assertThat(bodies).doesNotContain("](attachment:");
+        assertThat(bodies).contains("file-0.bin](");
+        assertThat(issueCodes(job.getId())).doesNotContain("NOTION_MEDIA_NOT_COPIED");
 
         // 재실행 — 원본이 그대로면 새 문서·새 리비전이 없다
         MigrationJob again = exportJob("workspace-export");
@@ -158,6 +166,11 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
         worker.drain(again.getId(), 500, () -> NOW);
         assertThat(wiki.pageCount()).isEqualTo((int) expected.pageCount());
         assertThat(wiki.pages()).allSatisfy(page -> assertThat(page.revisions).hasSize(1));
+        // 다시 받지도 올리지도 않는다 — 이번 잡의 blob은 원본 그대로라 건너뛰고 잡은 마감된다
+        assertThat(wiki.pages().stream().mapToLong(page -> page.attachments.size()).sum())
+                .isEqualTo(expected.assetCount());
+        assertThat(jobs.findById(again.getId()).orElseThrow().getStatus())
+                .isIn(MigrationJobStatus.COMPLETED, MigrationJobStatus.COMPLETED_WITH_WARNINGS);
     }
 
     @Test
@@ -183,12 +196,19 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
         assertThat(wiki.page(database).content).contains("| 이름 | 상태 |")
                 .contains("[첫 행](notion-page:" + ids.row() + ")").contains(":status[완료]{.success}");
         assertThat(wiki.page(targetOf("workspace-shared", ids.row())).content).startsWith(":::properties");
-        // 파일은 URL이 아니라 위치로
+        // 파일은 URL이 아니라 위치로 원장에 — 전송 직전에 블록을 다시 조회해 받은 서명 URL로 내려받았다
         String locator = jdbc.queryForObject("SELECT source_locator FROM migration_blob WHERE job_id = ?",
                 String.class, job.getId());
         assertThat(json.readTree(locator).path("locator").asText())
                 .isEqualTo("notion-file:block=" + ids.image() + ";page=" + ids.root());
         assertThat(locator).doesNotContain("X-Amz").doesNotContain("http");
+        assertThat(wiki.page(root).attachments).singleElement()
+                .satisfies(attachment -> assertThat(attachment.checksum).isEqualTo(SyntheticNotionExport.sha256(IMAGE)));
+        assertThat(wiki.page(root).content).contains("![](").doesNotContain("](attachment:")
+                .doesNotContain("이관되지 않은");
+        assertThat(NOTION.requests()).contains("GET /v1/blocks/" + ids.image());
+        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus())
+                .isIn(MigrationJobStatus.COMPLETED, MigrationJobStatus.COMPLETED_WITH_WARNINGS);
         assertThat(NOTION.rateLimitedCount()).isZero();
 
         // AC-8.2 — 같은 워크스페이스 id로 내보내기를 돌리면 같은 문서를 갱신한다(중복 0)
@@ -255,6 +275,7 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
         image.putObject("file").put("url", "https://stale.example/x.png").put("expiry_time", "2000-01-01T00:00:00Z");
         image.putArray("caption");
         image.put("name", "flow.png");
+        NOTION.putFile(ids.image(), IMAGE);
         NOTION.putChildren(ids.root(), List.of(
                 block(UUID.randomUUID().toString(), "paragraph", false, rich("루트 본문")),
                 block(ids.child(), "child_page", true, json.createObjectNode().put("title", "하위 문서")),

@@ -1,7 +1,9 @@
 package com.platform.migrationservice.migration.notion.engine;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.platform.migrationservice.migration.ImportKeys;
 import com.platform.migrationservice.migration.confluence.ImportedPageWriter;
+import com.platform.migrationservice.migration.confluence.media.MigrationAttachmentImporter;
 import com.platform.migrationservice.migration.ir.DocumentIrMarkdownContext;
 import com.platform.migrationservice.migration.ir.DocumentIrMarkdownResult;
 import com.platform.migrationservice.migration.ir.DocumentIrMarkdownWriter;
@@ -64,15 +66,15 @@ public class NotionStageHandlers {
     }
 
     @Bean
-    MigrationStageHandler notionExportMediaCopy(NotionStageSupport support, NotionBlobTransferPort transfer,
-                                                IssueReset reset) {
-        return new MediaCopy(MigrationProvider.NOTION_EXPORT, support, transfer, reset);
+    MigrationStageHandler notionExportMediaCopy(NotionStageSupport support, NotionAttachments attachments,
+                                                IssueReset reset, ResolveDependencies deps) {
+        return new MediaCopy(MigrationProvider.NOTION_EXPORT, support, attachments, reset, deps);
     }
 
     @Bean
-    MigrationStageHandler notionApiMediaCopy(NotionStageSupport support, NotionBlobTransferPort transfer,
-                                             IssueReset reset) {
-        return new MediaCopy(MigrationProvider.NOTION, support, transfer, reset);
+    MigrationStageHandler notionApiMediaCopy(NotionStageSupport support, NotionAttachments attachments,
+                                             IssueReset reset, ResolveDependencies deps) {
+        return new MediaCopy(MigrationProvider.NOTION, support, attachments, reset, deps);
     }
 
     @Bean
@@ -93,12 +95,6 @@ public class NotionStageHandlers {
     @Bean
     MigrationStageHandler notionApiVerify(NotionStageSupport support, WikiImportApi wiki) {
         return new Verify(MigrationProvider.NOTION, support, wiki);
-    }
-
-    /** W2 BlobTransfer가 빈으로 오면 그것이 이긴다(@ConditionalOnMissingBean 대신 단순 기본값 — 교체 시 이 빈을 지운다). */
-    @Bean
-    NotionBlobTransferPort notionBlobTransferPort() {
-        return new NotionBlobTransferPort.Pending();
     }
 
     /* ── NORMALIZE ───────────────────────────────────────── */
@@ -132,22 +128,27 @@ public class NotionStageHandlers {
     /* ── MEDIA_COPY ──────────────────────────────────────── */
 
     /**
-     * 이 항목의 blob 원장 행을 전송 포트에 넘기고(W2 전에는 "전송 대기" 경고만), 새로 전송이 끝난 행이 있으면
-     * IR을 다시 만든다 — 첫 정규화가 "옮기지 못한 첨부"로 남긴 자리가 진짜 첨부가 된다(DC MEDIA_COPY와 같은
-     * 재정규화 규칙). 그때 첫 패스의 첨부 누락 이슈는 틀린 말이 되므로 지운다.
+     * 이 항목의 첨부를 엔진 W2 경로로 스테이징한다(지문 계산 — 내보내기는 zip 엔트리 1차 패스, API는 새 URL로 받아
+     * 스풀). 지문을 아는 첨부가 생기면 IR을 다시 만든다 — 첫 정규화가 "옮기지 못한 첨부"로 남긴 자리가 진짜 첨부가
+     * 된다(DC MEDIA_COPY와 같은 재정규화 규칙). 그때 첫 패스의 첨부 누락 이슈는 틀린 말이 되므로 지운다.
+     * 위키 업로드는 문서가 생긴 뒤 RESOLVE가 한다.
+     *
+     * <p>원본이 그대로고 대상 문서가 살아 있으면(RESOLVE도 손대지 않을 문서) 받지 않고 이번 잡의 blob을 닫는다.</p>
      */
     static final class MediaCopy implements MigrationStageHandler {
         private final MigrationProvider provider;
         private final NotionStageSupport support;
-        private final NotionBlobTransferPort transfer;
+        private final NotionAttachments attachments;
         private final IssueReset reset;
+        private final ResolveDependencies deps;
 
-        MediaCopy(MigrationProvider provider, NotionStageSupport support, NotionBlobTransferPort transfer,
-                  IssueReset reset) {
+        MediaCopy(MigrationProvider provider, NotionStageSupport support, NotionAttachments attachments,
+                  IssueReset reset, ResolveDependencies deps) {
             this.provider = provider;
             this.support = support;
-            this.transfer = transfer;
+            this.attachments = attachments;
             this.reset = reset;
+            this.deps = deps;
         }
 
         @Override
@@ -162,15 +163,21 @@ public class NotionStageHandlers {
 
         @Override
         public MigrationStageOutcome handle(MigrationStageWork work) {
-            List<NotionBlobLedger.BlobRow> before = support.blobs().forItem(work.jobId(), work.itemId());
-            if (before.isEmpty() || work.dryRun()) {
+            if (support.blobs().forItem(work.jobId(), work.itemId()).isEmpty()) {
                 return MigrationStageOutcome.ok();
             }
-            long transferredBefore = before.stream().filter(NotionBlobLedger.BlobRow::transferred).count();
-            List<MigrationStageIssue> issues = new ArrayList<>(transfer.transfer(work, before));
-            long transferredAfter = support.blobs().forItem(work.jobId(), work.itemId()).stream()
-                    .filter(NotionBlobLedger.BlobRow::transferred).count();
-            if (transferredAfter > transferredBefore) {
+            if (work.dryRun()) {
+                // dry-run은 한 바이트도 받지 않는다(M-02) — 담긴 blob은 닫아 잡이 마감되게 한다
+                attachments.skipUnchanged(work);
+                return MigrationStageOutcome.ok();
+            }
+            if (Resolve.unchanged(deps, work)) {
+                attachments.skipUnchanged(work);
+                return MigrationStageOutcome.ok();
+            }
+            NotionAttachments.StageResult staged = attachments.stage(work);
+            List<MigrationStageIssue> issues = new ArrayList<>(staged.issues());
+            if (staged.resolvable()) {
                 reset.clearMediaNotCopied(work.itemId());
                 issues.addAll(support.normalize(work).issues());
             }
@@ -205,11 +212,14 @@ public class NotionStageHandlers {
         final MigrationItemRepository items;
         final MigrationParentWait parentWait;
         final WikiImportApi wiki;
+        final NotionAttachments attachments;
+        final MigrationAttachmentImporter attachmentImporter;
 
         ResolveDependencies(NotionStageSupport support, DocumentIrMarkdownWriter markdownWriter,
                             ImportedPageWriter pageWriter, MigrationObjectMappingWriter objectMappings,
                             MigrationObjectMappingRepository mappings, MigrationItemRepository items,
-                            MigrationParentWait parentWait, WikiImportApi wiki) {
+                            MigrationParentWait parentWait, WikiImportApi wiki, NotionAttachments attachments,
+                            MigrationAttachmentImporter attachmentImporter) {
             this.support = support;
             this.markdownWriter = markdownWriter;
             this.pageWriter = pageWriter;
@@ -218,6 +228,8 @@ public class NotionStageHandlers {
             this.items = items;
             this.parentWait = parentWait;
             this.wiki = wiki;
+            this.attachments = attachments;
+            this.attachmentImporter = attachmentImporter;
         }
     }
 
@@ -268,6 +280,7 @@ public class NotionStageHandlers {
                     .orElse(null);
             if (existingPageId != null && work.sourceChecksum().equals(existing.orElseThrow().getSourceChecksum())) {
                 deps.pageWriter.resequence(actorId, existingPageId, work.siblingOrder());
+                deps.attachments.skipUnchanged(work);
                 return MigrationStageOutcome.page(existingPageId, issues);
             }
 
@@ -276,7 +289,9 @@ public class NotionStageHandlers {
             ImportedPageWriter.ImportedPage page = new ImportedPageWriter.ImportedPage(work.targetSpaceId(),
                     parent(work, issues), canonicalId, ir.path("title").asText(""), rendered.markdown(), actorId,
                     "Notion", false, NotionPageReference.notionUrl(canonicalId), timestamp, timestamp, List.of(),
-                    work.siblingOrder(), WikiImportApi.ImportedPageType.PAGE, List.of());
+                    work.siblingOrder(), WikiImportApi.ImportedPageType.PAGE, List.of(),
+                    // 노션 두 공급자는 같은 키 계열("notion") — 내보내기 뒤 API 델타가 위키에서도 같은 문서다
+                    ImportKeys.page(provider, work.sourceInstanceId(), canonicalId));
             long pageId;
             if (existingPageId != null) {
                 ImportedPageWriter.ImportResult result = deps.pageWriter.update(actorId, existingPageId, page,
@@ -290,6 +305,7 @@ public class NotionStageHandlers {
             }
             deps.objectMappings.bindTargetPage(MAPPING_PROVIDER, work.sourceInstanceId(), canonicalId, pageId,
                     work.jobId());
+            issues.addAll(attachBody(work, pageId, rendered.markdown()));
             deps.objectMappings.upsert(MAPPING_PROVIDER, work.sourceInstanceId(), canonicalId, work.sourceVersion(),
                     work.sourceChecksum(), pageId, work.jobId());
             return MigrationStageOutcome.page(pageId, issues);
@@ -323,6 +339,38 @@ public class NotionStageHandlers {
             deps.parentWait.awaitParent(work, parentExternalId);
             issues.add(MigrationStageIssue.warning(NotionIssues.PARENT_NOT_FOUND, "page:" + parentExternalId));
             return null;
+        }
+
+        /**
+         * 첨부를 이 문서에 확정하고 본문의 {@code attachment:파일명} 참조를 위키가 준 주소로 바꾼다 — 첨부는 페이지에
+         * 매달리고 본문 참조는 첨부 id로 걸리므로 "문서 → 첨부 → 본문 정리" 순서다(새 리비전 없이 본문만).
+         */
+        private List<MigrationStageIssue> attachBody(MigrationStageWork work, long pageId, String markdown) {
+            MigrationAttachmentImporter.Registered registered = deps.attachments.upload(work, pageId);
+            List<MigrationStageIssue> issues = new ArrayList<>(registered.issues());
+            MigrationAttachmentImporter.Rewritten rewritten = deps.attachmentImporter.rewrite(markdown, registered);
+            issues.addAll(rewritten.issues());
+            if (!rewritten.markdown().equals(markdown)) {
+                deps.pageWriter.rewriteBody(work.requestedBy(), pageId, rewritten.markdown());
+                deps.support.payloads().write(work.itemId(), MigrationPayloadKind.MARKDOWN, rewritten.markdown());
+            }
+            return issues;
+        }
+
+        /** 원본도 그대로고 대상 문서도 살아 있는가(RESOLVE의 멱등 판정) — MEDIA_COPY가 받기 전에 본다. */
+        static boolean unchanged(ResolveDependencies deps, MigrationStageWork work) {
+            Optional<String> canonical = deps.support.payloads().read(work.itemId(), MigrationPayloadKind.IR)
+                    .map(payload -> deps.support.readJson(payload.body(), NotionIssues.IR_INVALID))
+                    .map(ir -> canonicalId(ir, work));
+            if (canonical.isEmpty()) {
+                return false;
+            }
+            return deps.mappings.findBySourceKey(MigrationObjectMapping.sourceKeyFor(MAPPING_PROVIDER,
+                            work.sourceInstanceId(), canonical.get()))
+                    .filter(mapping -> work.sourceChecksum().equals(mapping.getSourceChecksum()))
+                    .map(MigrationObjectMapping::getTargetPageId)
+                    .filter(id -> id != null && deps.wiki.getPage(work.requestedBy(), id).isPresent())
+                    .isPresent();
         }
 
         private static String canonicalId(JsonNode ir, MigrationStageWork work) {

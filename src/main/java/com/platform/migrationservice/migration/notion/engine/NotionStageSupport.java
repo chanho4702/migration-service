@@ -113,7 +113,7 @@ public class NotionStageSupport {
     public NormalizeResult normalize(MigrationStageWork work) {
         MigrationPayloadStore.StoredPayload stored = payloads.require(work.itemId(), MigrationPayloadKind.SNAPSHOT);
         JsonNode snapshot = readJson(stored.body(), NotionIssues.SNAPSHOT_INVALID);
-        List<NotionBlobLedger.BlobRow> rows = blobs.forItem(work.jobId(), work.itemId());
+        List<com.platform.migrationservice.migration.blob.BlobLedger.BlobRow> rows = blobs.forItem(work.jobId(), work.itemId());
         NotionNormalizationResult result;
         try {
             result = switch (snapshot.path("kind").asText("")) {
@@ -145,7 +145,7 @@ public class NotionStageSupport {
 
     private NotionNormalizationResult normalizeExport(MigrationStageWork work,
                                                       MigrationPayloadStore.StoredPayload stored,
-                                                      JsonNode snapshot, List<NotionBlobLedger.BlobRow> rows) {
+                                                      JsonNode snapshot, List<com.platform.migrationservice.migration.blob.BlobLedger.BlobRow> rows) {
         String path = snapshot.path("path").asText("");
         String html = snapshot.path("html").asText("");
         NotionHtmlPage page;
@@ -178,10 +178,10 @@ public class NotionStageSupport {
         }
     }
 
-    private Map<String, ResolvedMigrationAsset> assetsByPath(List<NotionBlobLedger.BlobRow> rows) {
+    private Map<String, ResolvedMigrationAsset> assetsByPath(List<com.platform.migrationservice.migration.blob.BlobLedger.BlobRow> rows) {
         Map<String, ResolvedMigrationAsset> assets = new HashMap<>();
-        for (NotionBlobLedger.BlobRow row : rows) {
-            if (!row.transferred()) {
+        for (com.platform.migrationservice.migration.blob.BlobLedger.BlobRow row : rows) {
+            if (!NotionBlobLedger.resolvable(row)) {
                 continue;
             }
             JsonNode locator = readJson(row.locatorJson(), NotionIssues.SNAPSHOT_INVALID);
@@ -193,10 +193,10 @@ public class NotionStageSupport {
         return assets;
     }
 
-    private Map<String, ResolvedMigrationAsset> assetsByBlock(List<NotionBlobLedger.BlobRow> rows) {
+    private Map<String, ResolvedMigrationAsset> assetsByBlock(List<com.platform.migrationservice.migration.blob.BlobLedger.BlobRow> rows) {
         Map<String, ResolvedMigrationAsset> assets = new HashMap<>();
-        for (NotionBlobLedger.BlobRow row : rows) {
-            if (!row.transferred()) {
+        for (com.platform.migrationservice.migration.blob.BlobLedger.BlobRow row : rows) {
+            if (!NotionBlobLedger.resolvable(row)) {
                 continue;
             }
             JsonNode locator = readJson(row.locatorJson(), NotionIssues.SNAPSHOT_INVALID);

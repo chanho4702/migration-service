@@ -198,6 +198,17 @@ class NotionArchiveIndexLedgerTest extends WikiImportTestSupport {
         node.closeAll();
     }
 
+    @Test
+    void 깨끗한_DB에_Flyway가_V1부터_V7까지_빈틈없이_순서대로_적용된다() {
+        // V4(이 색인)는 W2~W6(V5~V7)보다 늦게 만들었지만 번호는 앞이다 — 배포 전 main에 함께 들어가 순서대로 깔린다
+        List<String> versions = jdbc.queryForList(
+                "SELECT version FROM flyway_schema_history WHERE success AND version IS NOT NULL "
+                        + "ORDER BY installed_rank", String.class);
+        assertThat(versions).containsExactly("1", "2", "3", "4", "5", "6", "7");
+        assertThat(jdbc.queryForObject("SELECT to_regclass('migration_archive_entry') IS NOT NULL", Boolean.class))
+                .isTrue();
+    }
+
     /* ── 도구 ─────────────────────────────────────────────── */
 
     private NotionExportSessions sessions(String owner) {
