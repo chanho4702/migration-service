@@ -106,6 +106,7 @@ public class NotionExportExtractHandler implements MigrationStageHandler {
             }
             String key = "notion-export:" + work.externalObjectId() + ":" + asset.path();
             ObjectNode locatorJson = support.object();
+            locatorJson.put("kind", NotionBlobSourceOpeners.EXPORT_ENTRY);
             locatorJson.put("key", key);
             locatorJson.put("path", asset.path());
             locatorJson.put("locator", entry.get().toLocatorString());

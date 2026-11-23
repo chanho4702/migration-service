@@ -110,6 +110,7 @@ public class NotionApiExtractHandler implements MigrationStageHandler {
         for (NotionFileLocator file : snapshot.fileLocators()) {
             String key = file.toLocatorString();
             ObjectNode locator = support.object();
+            locator.put("kind", NotionBlobSourceOpeners.FILE);
             locator.put("key", key);
             locator.put("locator", key);
             String filename = file.name() == null || file.name().isBlank() ? "file" : file.name();
