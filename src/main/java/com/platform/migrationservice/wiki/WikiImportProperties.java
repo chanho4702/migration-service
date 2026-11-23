@@ -20,7 +20,8 @@ public record WikiImportProperties(
         @Value("${platform.migration.wiki.base-uri:http://localhost:9110}") URI baseUri,
         @Value("${platform.migration.wiki.internal-token:}") String internalToken,
         @Value("${platform.migration.wiki.connect-timeout:PT10S}") Duration connectTimeout,
-        @Value("${platform.migration.wiki.request-timeout:PT60S}") Duration requestTimeout) {
+        @Value("${platform.migration.wiki.request-timeout:PT60S}") Duration requestTimeout,
+        @Value("${platform.migration.wiki.presign-origins:}") String presignOrigins) {
 
     /** 위키 내부 import API의 고정 접두사. 게이트웨이는 이 경로를 라우팅하지 않는다. */
     public static final String IMPORT_PATH = "/internal/wiki/import";
@@ -33,6 +34,46 @@ public record WikiImportProperties(
         if (connectTimeout.isZero() || connectTimeout.isNegative()
                 || requestTimeout.isZero() || requestTimeout.isNegative()) {
             throw new IllegalArgumentException("timeouts must be positive");
+        }
+    }
+
+    /**
+     * presigned 업로드 대상이 이 설정된 origin(scheme://host[:port], 쉼표 구분) 중 하나와 <b>정확히</b> 같은가(63 P1).
+     * 대상 URL과 presignOrigin은 둘 다 위키 응답이 알려 준 값이라 그것끼리 비교하면 허용 목록이 아니다 — 운영자가
+     * 정한 목록과 파싱한 scheme·host·port로 견준다(접두 비교는 {@code https://store.example.attacker}를 통과시킨다).
+     * 비어 있으면 presigned를 쓰지 않는다(proxy만).
+     */
+    public boolean presignAllowed(String url) {
+        if (url == null || presignOrigins == null || presignOrigins.isBlank()) {
+            return false;
+        }
+        Origin target = Origin.parse(url);
+        if (target == null) {
+            return false;
+        }
+        for (String configured : presignOrigins.split(",")) {
+            Origin allowed = Origin.parse(configured.trim());
+            if (allowed != null && allowed.equals(target)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private record Origin(String scheme, String host, int port) {
+        static Origin parse(String value) {
+            try {
+                URI uri = URI.create(value);
+                String scheme = uri.getScheme() == null ? null : uri.getScheme().toLowerCase(java.util.Locale.ROOT);
+                if (!"http".equals(scheme) && !"https".equals(scheme) || uri.getHost() == null
+                        || uri.getRawUserInfo() != null) {
+                    return null;
+                }
+                int port = uri.getPort() != -1 ? uri.getPort() : "https".equals(scheme) ? 443 : 80;
+                return new Origin(scheme, uri.getHost().toLowerCase(java.util.Locale.ROOT), port);
+            } catch (IllegalArgumentException e) {
+                return null;
+            }
         }
     }
 

@@ -200,6 +200,17 @@ public class MigrationItemIntake {
     }
 
     /**
+     * 원본이 알려 준 첨부 식별(버전·sha256·크기)이 원장과 다르다 — 알려 준 값만 견준다(원본이 크기를 안 주면 비교하지
+     * 않는다: 스테이징이 실측 크기를 채워 두므로 null과 견주면 매번 바뀐 것으로 보인다). 처리 중(RUNNING)인 행은
+     * 건드리지 않는다 — 다음 델타가 다시 본다.
+     */
+    private static final String BLOB_CHANGED = """
+            (b.status <> 'RUNNING' AND (
+                (EXCLUDED.source_version IS NOT NULL AND EXCLUDED.source_version IS DISTINCT FROM b.source_version)
+             OR (EXCLUDED.declared_sha256 IS NOT NULL AND EXCLUDED.declared_sha256 IS DISTINCT FROM b.declared_sha256)
+             OR (EXCLUDED.declared_size IS NOT NULL AND EXCLUDED.declared_size IS DISTINCT FROM b.declared_size)))""";
+
+    /**
      * 첨부 배치(W2 원장). 소속 문서 항목을 source_key로 찾아 붙인다. 이미 있으면 위치·크기만 갱신한다.
      *
      * @return 소속 문서가 없어 건너뛴 수
@@ -241,13 +252,29 @@ public class MigrationItemIntake {
                           FROM d JOIN migration_item i ON i.job_id = ? AND i.source_key = d.pk
                         ON CONFLICT (job_id, source_key) DO UPDATE
                            SET source_locator = EXCLUDED.source_locator, filename = EXCLUDED.filename,
-                               media_type = EXCLUDED.media_type, declared_size = EXCLUDED.declared_size,
-                               declared_sha256 = EXCLUDED.declared_sha256, source_version = EXCLUDED.source_version,
+                               media_type = EXCLUDED.media_type,
+                               declared_size = COALESCE(EXCLUDED.declared_size, b.declared_size),
+                               declared_sha256 = COALESCE(EXCLUDED.declared_sha256, b.declared_sha256),
+                               source_version = COALESCE(EXCLUDED.source_version, b.source_version),
+                               -- 같은 키의 원본 바이트가 바뀌었으면(60 P1 — 노션 파일 블록처럼 키가 안정적인 공급자)
+                               -- 끝난·실패한 행도 처음부터 다시 옮긴다. 지문을 비워 옛 스풀·결과를 쓰지 않게 한다.
+                               status = CASE WHEN %1$s THEN 'PENDING' ELSE b.status END,
+                               stage = CASE WHEN %1$s THEN 'TRANSFER' ELSE b.stage END,
+                               actual_sha256 = CASE WHEN %1$s THEN NULL ELSE b.actual_sha256 END,
+                               transferred_bytes = CASE WHEN %1$s THEN 0 ELSE b.transferred_bytes END,
+                               upload_session_id = CASE WHEN %1$s THEN NULL ELSE b.upload_session_id END,
+                               target_outcome = CASE WHEN %1$s THEN NULL ELSE b.target_outcome END,
+                               retry_count = CASE WHEN %1$s THEN 0 ELSE b.retry_count END,
+                               session_attempts = CASE WHEN %1$s THEN 0 ELSE b.session_attempts END,
+                               dead_lettered_at = CASE WHEN %1$s THEN NULL ELSE b.dead_lettered_at END,
+                               last_error_code = CASE WHEN %1$s THEN NULL ELSE b.last_error_code END,
+                               skip_reason = CASE WHEN %1$s THEN NULL ELSE b.skip_reason END,
+                               ready_at = CASE WHEN %1$s THEN 'epoch'::timestamptz ELSE b.ready_at END,
                                updated_at = now(), lock_version = b.lock_version + 1
-                         WHERE b.status <> 'COMPLETED'
+                         WHERE b.status NOT IN ('COMPLETED', 'RUNNING') OR %1$s
                         RETURNING 1)
                     SELECT count(*) FROM d JOIN migration_item i ON i.job_id = ? AND i.source_key = d.pk
-                    """)) {
+                    """.formatted(BLOB_CHANGED))) {
                 ps.setArray(1, array(con, "text", pageKeys));
                 ps.setArray(2, array(con, "text", keys));
                 ps.setArray(3, array(con, "text", locators));

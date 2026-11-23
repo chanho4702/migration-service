@@ -63,6 +63,11 @@ public class WikiUploadClient {
     private volatile Info cachedInfo;
     private volatile long cachedAt;
 
+    /** presigned 대상이 허용 목록에 있는가 — 엔진이 세션 모드를 고를 때. */
+    public boolean presignAllowed(String url) {
+        return properties.presignAllowed(url);
+    }
+
     public WikiUploadClient(WikiImportProperties properties, ObjectMapper json) {
         this.properties = properties;
         this.json = json;
@@ -202,8 +207,8 @@ public class WikiUploadClient {
             JsonNode n = parse(response.body());
             return new PartAck(target.partNumber(), text(n, "etag"), n.path("receivedBytes").asLong(0));
         }
-        if (presignOrigin == null || !target.url().startsWith(presignOrigin)) {
-            // 위키가 알려 준 서명 저장소 밖의 주소는 따라가지 않는다(SSRF 허용 목록).
+        if (!properties.presignAllowed(target.url())) {
+            // 운영자가 허용한 저장소 origin 밖의 주소는 따라가지 않는다(SSRF 허용 목록, 63 P1).
             throw MigrationStageException.permanent(WikiImportCodes.REJECTED);
         }
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(target.url())).timeout(partTimeout(length));

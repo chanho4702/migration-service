@@ -209,6 +209,28 @@ class BlobTransferPortTest extends WikiImportTestSupport {
                 });
     }
 
+    @Test
+    void 델타에서_같은_키의_원본_버전이_바뀌면_끝난_첨부도_다시_연다() {
+        long size = 2048;
+        String locator = "{\"kind\":\"SYNTH\",\"seed\":5,\"size\":" + size + "}";
+        long blobId = register("v.bin", locator, size);
+        port.transfer(job.getId(), blobId, ACTOR, pageId, "notion:ws-1:file:v", false);
+        assertThat(blobs.find(job.getId(), blobId).orElseThrow().completed()).isTrue();
+
+        // 같은 버전으로 다시 담으면 그대로 끝난 상태.
+        intake.upsertBlobs(job.getId(), List.of(new DiscoveredBlob("p1", "blob:v.bin", locator, "v.bin", null,
+                size, null, "1")));
+        assertThat(blobs.find(job.getId(), blobId).orElseThrow().completed()).isTrue();
+
+        // 원본이 새 버전을 알려 주면 다시 옮길 대상이 된다(지문도 비운다).
+        intake.upsertBlobs(job.getId(), List.of(new DiscoveredBlob("p1", "blob:v.bin", locator, "v.bin", null,
+                size, null, "2")));
+        BlobLedger.BlobRow reopened = blobs.find(job.getId(), blobId).orElseThrow();
+        assertThat(reopened.status()).isEqualTo("PENDING");
+        assertThat(reopened.actualSha256()).isNull();
+        assertThat(reopened.targetAttachmentId()).as("같은 위키 첨부의 새 버전으로 올린다").isNotNull();
+    }
+
     private long register(String filename, String locator, long size) {
         intake.upsertBlobs(job.getId(), List.of(new DiscoveredBlob("p1", "blob:" + filename, locator, filename, null,
                 size, null, "1")));

@@ -41,6 +41,8 @@ class DiscoveryResumeTest extends WikiImportTestSupport {
     @Autowired MigrationJobRepository jobs;
     @Autowired MigrationSourceRepository sources;
     @Autowired MigrationCounters counters;
+    @Autowired com.platform.migrationservice.migration.MigrationJobService migrations;
+    @Autowired com.platform.migrationservice.permission.FakePermissionClient permissions;
 
     private FakeConfluenceDcServer dc;
 
@@ -90,6 +92,12 @@ class DiscoveryResumeTest extends WikiImportTestSupport {
         assertThat(state(job)).isEqualTo("FAILED");
         long before = counters.read(job.getId()).total("PAGE");
         assertThat(before).isEqualTo((long) failAtListRequest * 100);
+        // 일부만 발견한 채로는 시작할 수 없다(60 P1) — 나머지가 빠진 잡이 COMPLETED로 끝난다.
+        permissions.reset();
+        permissions.allow(1L, 1L, com.platform.migrationservice.permission.SpaceAction.ADMIN);
+        assertThatThrownBy(() -> migrations.start(1L, job.getId(), NOW))
+                .isInstanceOf(com.platform.common.error.ConflictException.class)
+                .hasMessageContaining("발견이 중간에 실패");
 
         dc.resetCounters();
         runner.runNow(job.getId(), NOW);

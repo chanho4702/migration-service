@@ -420,6 +420,10 @@ public class MigrationJobService {
         if (job.getDiscoveryState() == MigrationDiscoveryState.RUNNING) {
             throw new ConflictException("원본 발견이 아직 진행 중입니다 — 끝난 뒤 시작하세요");
         }
+        if (job.getDiscoveryState() == MigrationDiscoveryState.FAILED) {
+            // 일부만 발견한 채 시작하면 나머지 문서가 빠진 잡이 COMPLETED로 끝난다(60 P1). 수동 등록(IDLE)은 그대로.
+            throw new ConflictException("원본 발견이 중간에 실패했습니다 — 발견을 다시 실행해 끝까지 마친 뒤 시작하세요");
+        }
         long itemCount = counters.read(jobId).total("PAGE");
         if (itemCount == 0) {
             // 항목 0으로 시작하면 job이 즉시 COMPLETED로 마감돼 "성공적으로 아무것도 안 옮겼다"가 된다.

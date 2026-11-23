@@ -23,6 +23,8 @@ public abstract class WikiImportTestSupport {
     static void wikiImportProperties(DynamicPropertyRegistry registry) {
         registry.add("platform.migration.wiki.base-uri", wiki::baseUrl);
         registry.add("platform.migration.wiki.internal-token", () -> FakeWikiImportServer.INTERNAL_TOKEN);
+        // 가짜 저장소(/__storage)는 가짜 위키와 같은 origin이다 — presigned 허용 목록.
+        registry.add("platform.migration.wiki.presign-origins", wiki::baseUrl);
         registry.add("platform.migration.staging-dir", STAGING_DIR::toString);
     }
 }

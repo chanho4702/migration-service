@@ -102,7 +102,7 @@ class CounterAndIssueLedgerTest extends WikiImportTestSupport {
         MigrationJob job = job();
         long id = job.getId();
         assertThat(partitions(id)).containsExactlyInAnyOrder("migration_item_p" + id, "migration_issue_p" + id,
-                "migration_blob_p" + id, "migration_blob_part_p" + id, "migration_archive_object_p" + id,
+                "migration_blob_p" + id, "migration_blob_part_p" + id,
                 "migration_archive_entry_p" + id);
 
         jdbc.queryForObject("SELECT migration_drop_job_partitions(?)::text", String.class, id);

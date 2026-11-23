@@ -70,6 +70,9 @@ platform:
       internal-token: ${WIKI_INTERNAL_TOKEN:}
       connect-timeout: ${WIKI_IMPORT_CONNECT_TIMEOUT:PT10S}
       request-timeout: ${WIKI_IMPORT_REQUEST_TIMEOUT:PT60S}
+      # presigned 업로드를 허용할 저장소 origin(scheme://host[:port], 쉼표 구분). 위키 응답이 알려 주는 주소를
+      # 그대로 따라가지 않기 위한 허용 목록이다 — 비우면 presigned를 쓰지 않고 proxy로만 보낸다(63 P1).
+      presign-origins: ${MIGRATION_WIKI_PRESIGN_ORIGINS:}
     # 첨부 바이트를 위키로 올리기 전에 잠시 두는 자리 + 단계 산출물(payloads/, gzip). 컨테이너에서는 볼륨을 붙인다.
     staging-dir: ${MIGRATION_STAGING_DIR:./data/migration-staging}
     # 이관 첨부 상한(바이트, 기본 50GiB — 위키 WIKI_IMPORT_MAX_ATTACHMENT_BYTES와 같은 값). 스트림 전송이라 힙과 무관.

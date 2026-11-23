@@ -430,7 +430,9 @@ public class BlobTransferService {
 
     /** presignOrigin에 TCP로 닿는가(5분 캐시). 안 닿으면 세션을 proxy로 연다. */
     public boolean presignReachable(WikiUploadClient.Info info) {
-        if (info.presignOrigin() == null || !info.uploadModes().contains("presigned")) {
+        if (info.presignOrigin() == null || !info.uploadModes().contains("presigned")
+                || !wiki.presignAllowed(info.presignOrigin())) {
+            // 허용 목록(MIGRATION_WIKI_PRESIGN_ORIGINS) 밖이면 TCP 탐침도 보내지 않고 proxy로 연다(63 P1).
             return false;
         }
         long[] cached = presignReach.get(info.presignOrigin());
