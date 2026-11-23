@@ -3,8 +3,8 @@
 이 문서는 `migration-service`의 **실행 이미지(bootJar)에 포함되는 서드파티 라이브러리**(`runtimeClasspath`)와 POM에 선언된 라이선스 목록이다.
 각 라이브러리의 저작권 고지·NOTICE·라이선스 전문은 해당 jar의 `META-INF/`와 아래 프로젝트 URL에 있다.
 
-- 생성: `infra-settings/scripts/notices/New-BackendNotices.ps1` (기준 build.gradle sha256 6591c908b44d, 서브프로젝트: (단일))
-- 라이브러리 수: 183 (jsoup 1.21.2 수동 추가 — WIKI-2 W7, 다음 생성 스크립트 실행 때 정합 확인)
+- 생성: `infra-settings/scripts/notices/New-BackendNotices.ps1` (기준 build.gradle sha256 fff2ae9d1f79, 서브프로젝트: (단일))
+- 라이브러리 수: 221
 - 컨테이너 베이스 이미지(eclipse-temurin, GPL-2.0 with Classpath Exception)와 플랫폼이 함께 띄우는 이미지 목록은 `infra-settings/THIRD-PARTY-NOTICES.md`.
 - 상표: Jira, Confluence, Atlassian은 Atlassian Pty Ltd의 상표이며 본 제품은 Atlassian과 무관합니다.
 
@@ -16,7 +16,7 @@
 
 | 라이선스 | 라이브러리 수 |
 |---|---|
-| Apache-2.0 | 148 |
+| Apache-2.0 | 186 |
 | BSD (조항 수 수동 확인) | 2 |
 | BSD-2-Clause | 1 |
 | BSD-3-Clause | 3 |
@@ -81,9 +81,16 @@
 | io.micrometer:micrometer-core | 1.16.5 | https://github.com/micrometer-metrics/micrometer |
 | io.micrometer:micrometer-jakarta9 | 1.16.5 | https://github.com/micrometer-metrics/micrometer |
 | io.micrometer:micrometer-observation | 1.16.5 | https://github.com/micrometer-metrics/micrometer |
+| io.micrometer:micrometer-registry-prometheus | 1.16.5 | https://github.com/micrometer-metrics/micrometer |
 | io.perfmark:perfmark-api | 0.27.0 | https://github.com/perfmark/perfmark |
 | io.projectreactor:reactor-core | 3.8.5 | https://github.com/reactor/reactor-core |
 | io.projectreactor.addons:reactor-extra | 3.6.0 | https://github.com/reactor/reactor-addons |
+| io.prometheus:prometheus-metrics-config | 1.4.3 | http://github.com/prometheus/client_java |
+| io.prometheus:prometheus-metrics-core | 1.4.3 | http://github.com/prometheus/client_java |
+| io.prometheus:prometheus-metrics-exposition-formats | 1.4.3 | http://github.com/prometheus/client_java |
+| io.prometheus:prometheus-metrics-exposition-textformats | 1.4.3 | http://github.com/prometheus/client_java |
+| io.prometheus:prometheus-metrics-model | 1.4.3 | http://github.com/prometheus/client_java |
+| io.prometheus:prometheus-metrics-tracer-common | 1.4.3 | http://github.com/prometheus/client_java |
 | io.swagger.core.v3:swagger-annotations-jakarta | 2.2.47 | https://github.com/swagger-api/swagger-core |
 | io.swagger.core.v3:swagger-core-jakarta | 2.2.47 | https://github.com/swagger-api/swagger-core |
 | io.swagger.core.v3:swagger-models-jakarta | 2.2.47 | https://github.com/swagger-api/swagger-core |
@@ -183,6 +190,37 @@
 | org.springframework.security:spring-security-oauth2-resource-server | 7.0.5 | https://spring.io/projects/spring-security |
 | org.springframework.security:spring-security-web | 7.0.5 | https://spring.io/projects/spring-security |
 | org.yaml:snakeyaml | 2.5 | https://bitbucket.org/snakeyaml/snakeyaml |
+| software.amazon.awssdk:annotations | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:apache5-client | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:arns | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:auth | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:aws-core | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:aws-query-protocol | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:aws-xml-protocol | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:bom | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:checksums | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:checksums-spi | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:crt-core | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:endpoints-spi | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:http-auth | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:http-auth-aws | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:http-auth-aws-eventstream | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:http-auth-spi | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:http-client-spi | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:identity-spi | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:json-utils | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:metrics-spi | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:profiles | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:protocol-core | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:regions | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:retries | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:retries-spi | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:s3 | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:sdk-core | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:third-party-jackson-core | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:utils | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.awssdk:utils-lite | 2.49.6 | https://aws.amazon.com/sdkforjava |
+| software.amazon.eventstream:eventstream | 1.0.1 | https://github.com/awslabs/aws-eventstream-java |
 | tools.jackson:jackson-bom | 3.1.2 | https://github.com/FasterXML/jackson-bom |
 | tools.jackson.core:jackson-core | 3.1.2 | https://github.com/FasterXML/jackson-core |
 | tools.jackson.core:jackson-databind | 3.1.2 | https://github.com/FasterXML/jackson |
