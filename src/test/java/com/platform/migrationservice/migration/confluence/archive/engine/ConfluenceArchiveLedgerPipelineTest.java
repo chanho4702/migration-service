@@ -74,6 +74,7 @@ class ConfluenceArchiveLedgerPipelineTest extends WikiImportTestSupport {
     @Autowired FakeMigrationPrincipalResolver principals;
     @Autowired ConfluenceArchiveSessions sessions;
     @Autowired MigrationSpaceMappingRepository spaceMappings;
+    @Autowired com.platform.migrationservice.migration.MigrationBlobRetryService blobRetry;
     @Value("${platform.migration.source-dir}") String sourceDir;
 
     private final ObjectMapper json = new ObjectMapper();
@@ -320,6 +321,46 @@ class ConfluenceArchiveLedgerPipelineTest extends WikiImportTestSupport {
 
     private static String sha256(byte[] bytes) throws Exception {
         return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
+    }
+
+    @Test
+    void 엔트리가_빠진_첨부는_그것만_데드레터고_원본을_고친_뒤_첨부_재시도는_문서를_다시_쓰지_않는다() throws Exception {
+        SyntheticConfluenceArchive.Options o = options();
+        o.pages = 4;
+        o.commentEvery = 0;
+        o.missingAttachmentAt = 2;
+        Path zip = dir.resolve("space.zip");
+        SyntheticConfluenceArchive.write(zip, o);
+        MigrationJob job = archiveJob("retry.example.com", relative(zip));
+        runner.runNow(job.getId(), NOW);
+        migrations.start(ADMIN, job.getId(), NOW);
+        worker.drain(job.getId(), 500, () -> NOW);
+
+        // 문서는 전부 옮겨지고, 엔트리가 없는 첨부 하나만 데드레터(그 이유 코드로)
+        assertThat(items.findByJobIdAndStatusOrderByIdAsc(job.getId(), MigrationItemStatus.DEAD_LETTER)).isEmpty();
+        assertThat(jdbc.queryForList("SELECT status || ':' || coalesce(last_error_code,'-') FROM migration_blob "
+                + "WHERE job_id = ? AND status <> 'COMPLETED'", String.class, job.getId()))
+                .containsExactly("DEAD_LETTER:" + com.platform.migrationservice.migration.confluence.archive.ArchiveCodes.ATTACHMENT_ENTRY_MISSING);
+        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus()).isEqualTo(MigrationJobStatus.COMPLETED_WITH_WARNINGS);
+        long page2 = target("retry.example.com", pageId(2));
+        int revisions = wiki.page(page2).revisions.size();
+        assertThat(wiki.page(page2).attachment("file-2.bin")).isEmpty();
+
+        // 운영자가 빠진 엔트리를 채운 백업으로 갈아 끼운다(같은 경로) → 첨부만 재시도
+        o.missingAttachmentAt = -1;
+        sessions.closeAll();
+        SyntheticConfluenceArchive.write(zip, o);
+        blobRetry.retry(ADMIN, job.getId(), new com.platform.migrationservice.migration.dto.MigrationBlobRetryRequest(
+                null, null, com.platform.migrationservice.migration.confluence.archive.ArchiveCodes.ATTACHMENT_ENTRY_MISSING));
+        worker.drain(job.getId(), 500, () -> NOW);
+
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM migration_blob WHERE job_id = ? AND status <> 'COMPLETED'",
+                Integer.class, job.getId())).isZero();
+        var file = wiki.page(page2).attachment("file-2.bin").orElseThrow(() -> new AssertionError("재시도 후에도 첨부 없음"));
+        assertThat(file.checksum).isEqualTo(sha256(SyntheticConfluenceArchive.attachmentBytes(2, 2, o.attachmentBytes)));
+        // 문서는 다시 쓰지 않는다(새 리비전 없음) — 첨부만 붙는다
+        assertThat(wiki.page(page2).revisions).hasSize(revisions);
+        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus()).isEqualTo(MigrationJobStatus.COMPLETED);
     }
 
     private long target(String instance, long sourcePageId) {

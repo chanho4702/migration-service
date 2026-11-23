@@ -112,8 +112,10 @@ public class ConfluenceArchiveStageHandlers {
                 if (rows.isEmpty() || work.dryRun()) {
                     return MigrationStageOutcome.ok();
                 }
-                if (alreadyImported(work, mappings, existence)) {
-                    // 같은 상태로 이미 옮겨진 문서 — RESOLVE도 손대지 않는다(DC와 같은 판정)
+                if (alreadyImported(work, mappings, existence) && !ledger.hasOpen(work.jobId(), work.itemId())) {
+                    // 같은 상태로 이미 옮겨진 문서이고 열린 첨부도 없다 — RESOLVE도 손대지 않는다(DC와 같은 판정).
+                    // 열린 첨부가 있으면(첨부 재시도 POST /blobs/retry) 문서는 그대로 두고 그 첨부만 stage한다 —
+                    // RESOLVE(DC 위임)의 unchanged 분기가 port.upload + 본문 참조 갱신만 한다(새 리비전 없음).
                     return MigrationStageOutcome.ok();
                 }
                 List<MigrationStageIssue> issues = new ArrayList<>();
