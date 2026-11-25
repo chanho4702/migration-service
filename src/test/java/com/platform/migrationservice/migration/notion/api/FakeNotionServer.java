@@ -162,6 +162,16 @@ public class FakeNotionServer {
         }
     }
 
+    /**
+     * 속도 창을 비운다 — 테스트마다 원본(통합)이 새로 시작하는 것처럼. 테스트마다 원본 id가 달라 엔진 리미터는 새
+     * 버킷(1초 버스트)으로 시작하는데, 이 창에 앞 테스트의 요청이 남아 있으면 첫 요청부터 429를 맞는다.
+     */
+    public void resetRateWindow() {
+        synchronized (window) {
+            window.clear();
+        }
+    }
+
     /** 1초 창에 3건 초과면 429. 관측 최대치도 기록한다. */
     private boolean overRate() {
         long now = System.nanoTime();

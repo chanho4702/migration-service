@@ -102,6 +102,7 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
         wiki.reset();
         permissions.reset();
         TestLedger.reset(jdbc);
+        NOTION.resetRateWindow();
         spaceId = wiki.putSpace("노션 이관 대상");
         permissions.allow(ADMIN, spaceId, SpaceAction.ADMIN);
         exportDir = Path.of(sourceDir).resolve("notion-" + UUID.randomUUID());
