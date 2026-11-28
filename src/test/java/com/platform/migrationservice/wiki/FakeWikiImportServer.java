@@ -471,48 +471,72 @@ public class FakeWikiImportServer {
     public final List<long[]> moves = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     /**
-     * {@code POST /pages/{id}/move} {parentId|null, position, expectedVersion?}. 대상 부모가 없거나 휴지통이면 404,
-     * 자기 자신·자손 아래로는 409(순환), expectedVersion이 다르면 409. 리비전은 만들지 않는다.
+     * {@code POST /pages/{id}/move} {parentId|null, position|null, expectedVersion|null} — 위키 E-2.11과 같은 규칙.
+     * 없는 문서·부모 404 · 다른 스페이스 부모·자기/자손 아래·블로그·음수 position 400 · 보관(휴지통) 문서·부모·버전 불일치 409.
+     * position은 새 부모의 형제(옮기는 문서 제외) 목록에서 0부터, null이면 같은 부모는 제자리·다른 부모는 맨 뒤.
+     * 이미 그 부모·그 자리면 UNCHANGED. 리비전·버전을 올리지 않는다.
      */
     private void move(HttpExchange exchange, long pageId) throws IOException {
         FakePage page = pages.get(pageId);
-        if (page == null || page.trashed) {
-            respondError(exchange, 404, "문서를 찾을 수 없습니다: " + pageId);
+        if (page == null) {
+            respondError(exchange, 404, "페이지 없음: " + pageId);
             return;
         }
         JsonNode body = readJson(exchange);
-        Long parentId = body.path("parentId").isNull() || body.path("parentId").isMissingNode()
-                ? null : body.path("parentId").asLong();
+        Long parentId = body.hasNonNull("parentId") ? body.path("parentId").asLong() : null;
         Long position = body.hasNonNull("position") ? body.path("position").asLong() : null;
+        if (position != null && position < 0) {
+            respondError(exchange, 400, "position은 0 이상이어야 합니다");
+            return;
+        }
+        if (page.trashed) {
+            respondError(exchange, 409, "보관된 문서는 옮길 수 없습니다");
+            return;
+        }
         if (body.hasNonNull("expectedVersion") && body.path("expectedVersion").asLong() != page.version) {
             respondError(exchange, 409, "다른 사용자가 먼저 수정했습니다");
             return;
         }
+        if ("BLOG".equals(page.type)) {
+            respondError(exchange, 400, "블로그 글은 트리에 속하지 않아 옮길 수 없습니다");
+            return;
+        }
         if (parentId != null) {
             FakePage parent = pages.get(parentId);
-            if (parent == null || parent.trashed || parent.spaceId != page.spaceId) {
-                respondError(exchange, 404, "대상 부모 문서를 찾을 수 없습니다: " + parentId);
+            if (parent == null) {
+                respondError(exchange, 404, "부모 페이지 없음: " + parentId);
+                return;
+            }
+            if (parent.spaceId != page.spaceId) {
+                respondError(exchange, 400, "다른 스페이스로는 옮길 수 없습니다");
+                return;
+            }
+            if (parent.trashed) {
+                respondError(exchange, 409, "보관된 부모 아래로는 옮길 수 없습니다");
                 return;
             }
             for (FakePage cursor = parent; cursor != null;
                  cursor = cursor.parentId == null ? null : pages.get(cursor.parentId)) {
                 if (cursor.id == pageId) {
-                    respondError(exchange, 409, "문서를 자기 하위로 옮길 수 없습니다");
+                    respondError(exchange, 400, "문서를 자기 하위로 옮길 수 없습니다");
                     return;
                 }
             }
         }
-        boolean same = java.util.Objects.equals(page.parentId, parentId) && position == null;
-        if (!java.util.Objects.equals(page.parentId, parentId)) {
+        boolean sameParent = java.util.Objects.equals(page.parentId, parentId);
+        long before = page.sortOrder;
+        if (!sameParent) {
             page.parentId = parentId;
-            page.sortOrder = position != null ? position : nextSortOrder(page.spaceId, parentId);
+            page.sortOrder = position != null ? position + 1 : nextSortOrder(page.spaceId, parentId);
         } else if (position != null) {
-            page.sortOrder = position;
+            page.sortOrder = position + 1;
         }
+        boolean unchanged = sameParent && page.sortOrder == before;
         moves.add(new long[]{pageId, parentId == null ? -1 : parentId, position == null ? -1 : position});
         respond(exchange, 200, "{\"pageId\":" + pageId + ",\"parentId\":" + (parentId == null ? "null" : parentId)
-                + ",\"position\":0,\"sortOrder\":" + page.sortOrder + ",\"version\":" + page.version
-                + ",\"outcome\":\"" + (same ? "UNCHANGED" : "MOVED") + "\"}");
+                + ",\"position\":" + (position == null ? 0 : position) + ",\"sortOrder\":" + page.sortOrder
+                + ",\"version\":" + page.version + ",\"outcome\":\"" + (unchanged ? "UNCHANGED" : "MOVED")
+                + "\"}");
     }
 
     private void uploadAttachment(HttpExchange exchange, long pageId) throws IOException {

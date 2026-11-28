@@ -250,6 +250,22 @@ class ConfluenceDcDeltaTest extends WikiImportTestSupport {
                 Long.class, job.getId())).isZero();
     }
 
+    @Test
+    void 부모가_그대로면_전체_재실행도_델타도_이동을_한_번도_부르지_않는다() {
+        // 사람이 위키에서 옮긴 문서를 재실행이 되돌리지 않는다 — 이동은 원본이 옮겼을 때만
+        MigrationJob first = full("REPORT");
+        long page = pageOf("생성 문서 70");
+        long humanParent = pageOf("생성 문서 10");
+        wiki.page(page).parentId = humanParent;
+
+        full("REPORT");
+        deltaRun(first);
+
+        assertThat(wiki.moves).isEmpty();
+        assertThat(wiki.page(page).parentId).isEqualTo(humanParent);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM migration_item WHERE move_pending", Long.class)).isZero();
+    }
+
     private long pageOf(String title) {
         return wiki.pages().stream().filter(p -> p.title.equals(title) && !p.trashed).findFirst().orElseThrow().id;
     }
