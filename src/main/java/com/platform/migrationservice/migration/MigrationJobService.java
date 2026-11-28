@@ -110,6 +110,7 @@ public class MigrationJobService {
     private final MigrationSourcePaths sourcePaths;
     private final SourceRateLimiter rateLimiter;
     private final ObjectMapper json;
+    private final com.platform.migrationservice.migration.worker.MigrationFinalizer finalizer;
     private final org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
 
     /**
@@ -133,8 +134,12 @@ public class MigrationJobService {
     }
 
     public MigrationJobResponse create(long userId, MigrationJobCreateRequest req) {
-        requireTargetSpace(userId, req.targetSpaceId());
-        requireAdmin(userId, req.targetSpaceId());
+        if (req.targetSpaceId() != null) {
+            requireTargetSpace(userId, req.targetSpaceId());
+            requireAdmin(userId, req.targetSpaceId());
+        } else if (req.spaceMappings() == null || req.spaceMappings().isEmpty()) {
+            throw new IllegalArgumentException("대상 스페이스(targetSpaceId)나 스페이스 매핑(spaceMappings)을 지정하세요");
+        }
         SourceSpec spec = sourceSpec(req);
         if (spec.secret() != null && !secrets.isConfigured()) {
             // 평문 폴백이 없다(C-8) — 키 없이 토큰을 받아 두면 DB와 백업에 평문이 남는다.
@@ -390,7 +395,13 @@ public class MigrationJobService {
         if (!job.getStatus().isTerminal() || job.getStatus() == MigrationJobStatus.CANCELLED) {
             throw new ConflictException("끝난 작업에만 링크 정리를 다시 돌릴 수 있습니다: " + job.getStatus());
         }
-        MigrationLinkFixupService.Result result = linkFixup.rerun(jobId);
+        MigrationLinkFixupService.Result result;
+        try {
+            result = linkFixup.rerun(jobId);
+        } catch (MigrationStageException e) {
+            // 위키 일시 장애·속도 제한 — 커서는 확정된 문서 뒤에 남아 있으니 다시 누르면 그 자리부터(64 #3).
+            throw new ServiceUnavailableException("위키에 연결할 수 없어 링크 정리를 멈췄습니다 — 잠시 뒤 다시 시도하세요");
+        }
         return new MigrationLinkFixupResponse(jobId, result.touched(), result.failed());
     }
 
@@ -441,6 +452,7 @@ public class MigrationJobService {
             throw new IllegalArgumentException(MIGRATION_NOTHING_DISCOVERED);
         }
         createMappedSpaces(job);
+        bindDefaultTarget(job);
         job.start(now);
         // FULL 실행 기록(W6 실행 모델). 델타는 MigrationDeltaService가 연다.
         jdbcTemplate.update("INSERT INTO migration_run (job_id, type, status, started_at) VALUES (?, 'FULL', 'RUNNING', ?)",
@@ -454,6 +466,7 @@ public class MigrationJobService {
                 && job.getStatus() != MigrationJobStatus.PAUSED) {
             throw new ConflictException("이미 종료된 job입니다: " + job.getStatus());
         }
+        finalizer.abandon(jobId); // 마무리 중이었어도 단계를 접는다(상태 CHECK: 단계는 RUNNING에서만)
         job.cancel(now);
         forgetCredentialsIfRequested(job, now);
         return MigrationJobResponse.from(job, counters.read(jobId).total("PAGE"));
@@ -483,12 +496,30 @@ public class MigrationJobService {
         }
     }
 
+    /**
+     * 대상 없이 만든 잡(새 스페이스만 만드는 잡) — 매핑이 하나이거나 기본("*") 매핑이 있으면 그 스페이스를 잡의 기본 대상으로
+     * 둔다. 공급자 handler·대조·재색인은 잡 대상을 기본으로 쓰므로 이것으로 충분하다. 여러 원본 스페이스를 각자 다른 곳으로
+     * 보내는 잡(아카이브·노션)은 handler가 매핑을 원본 스페이스별로 푼다.
+     */
+    private void bindDefaultTarget(MigrationJob job) {
+        if (job.getTargetSpaceId() != null) {
+            return;
+        }
+        List<MigrationSpaceMapping> all = spaceMappings.findByKeyJobIdOrderByKeySourceSpaceKeyAsc(job.getId());
+        MigrationSpaceMapping chosen = all.stream().filter(m -> "*".equals(m.getKey().getSourceSpaceKey()))
+                .findFirst().orElse(all.size() == 1 ? all.get(0) : null);
+        if (chosen != null && chosen.getTargetSpaceId() != null) {
+            job.bindTargetSpace(chosen.getTargetSpaceId());
+        }
+    }
+
     /** 일시정지(전환일 운영). 진행 중이던 항목은 끝까지 가고 새로 집지 않는다. */
     public MigrationJobResponse pause(long userId, long jobId) {
         MigrationJob job = lockJob(userId, jobId);
         if (job.getStatus() != MigrationJobStatus.RUNNING) {
             throw new ConflictException("실행 중인 작업만 일시정지할 수 있습니다: " + job.getStatus());
         }
+        finalizer.abandon(jobId); // 재개하면 소진 판정부터 다시(링크 정리 커서는 남는다)
         job.pause();
         return MigrationJobResponse.from(job, counters.read(jobId).total("PAGE"));
     }
@@ -567,8 +598,17 @@ public class MigrationJobService {
     private MigrationJob requireJob(long userId, long jobId) {
         MigrationJob job = jobs.findById(jobId)
                 .orElseThrow(() -> new NotFoundException("마이그레이션 작업을 찾을 수 없습니다: " + jobId));
-        requireAdmin(userId, job.getTargetSpaceId());
+        requireJobAdmin(userId, job);
         return job;
+    }
+
+    /** 대상 스페이스 ADMIN. 대상 없이 만든 잡(스페이스 매핑만)은 만들 때처럼 전역 관리자. */
+    private void requireJobAdmin(long userId, MigrationJob job) {
+        if (job.getTargetSpaceId() == null) {
+            requireGlobalAdmin(userId);
+        } else {
+            requireAdmin(userId, job.getTargetSpaceId());
+        }
     }
 
     /**
@@ -578,7 +618,7 @@ public class MigrationJobService {
     private MigrationJob lockJob(long userId, long jobId) {
         MigrationJob job = jobs.findByIdForUpdate(jobId)
                 .orElseThrow(() -> new NotFoundException("마이그레이션 작업을 찾을 수 없습니다: " + jobId));
-        requireAdmin(userId, job.getTargetSpaceId());
+        requireJobAdmin(userId, job);
         return job;
     }
 

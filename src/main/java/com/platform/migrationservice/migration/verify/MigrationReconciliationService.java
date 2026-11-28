@@ -203,6 +203,7 @@ public class MigrationReconciliationService {
         String prefix = ImportKeys.family(job.getProvider()) + ":" + job.getSourceInstanceId() + ":";
 
         // -- 문서: 원장(object map, 대상 id 순) ⋈ 위키(imported-pages, 대상 id 순)
+        //    한 문서에 매핑이 둘일 수 있다(아카이브 1차 + 같은 계열 REST 키 — 같은 위키 문서) — 대상 id로 한 번만 센다.
         long pageMatched = 0;
         long pageMissing = 0;
         long pageOrphans = 0;
@@ -211,7 +212,7 @@ public class MigrationReconciliationService {
             Iterator<long[]> ledger = keyset(after -> {
                 beat(jobId, token);
                 return jdbc.query("""
-                    SELECT m.target_page_id FROM migration_object_map m
+                    SELECT DISTINCT m.target_page_id FROM migration_object_map m
                      WHERE m.last_job_id = ? AND m.target_page_id IS NOT NULL AND m.target_page_id > ?
                        AND NOT EXISTS (SELECT 1 FROM migration_delete_candidate c
                                         WHERE c.job_id = m.last_job_id AND c.target_page_id = m.target_page_id
@@ -354,9 +355,66 @@ public class MigrationReconciliationService {
     private Iterator<WikiImportApi.ImportedAttachmentRow> mergedAttachments(long actor, Set<Long> spaces) {
         List<Iterator<WikiImportApi.ImportedAttachmentRow>> sources = new ArrayList<>();
         for (Long space : spaces) {
-            sources.add(cursor(after -> wiki.importedAttachments(actor, space, after, PAGE)));
+            sources.add(attachmentCursor(actor, space));
         }
-        return merge(sources, WikiImportApi.ImportedAttachmentRow::attachmentId);
+        // 한 첨부에 키가 여럿이면 위키가 행을 여럿 준다(E-2.14) — 첨부 하나로 센다(같은 id 연속 행은 건너뛴다).
+        Iterator<WikiImportApi.ImportedAttachmentRow> merged = merge(sources, WikiImportApi.ImportedAttachmentRow::attachmentId);
+        return new Iterator<>() {
+            private WikiImportApi.ImportedAttachmentRow peeked;
+            private Long last;
+
+            @Override
+            public boolean hasNext() {
+                while (peeked == null && merged.hasNext()) {
+                    WikiImportApi.ImportedAttachmentRow row = merged.next();
+                    if (last == null || row.attachmentId() != last) {
+                        peeked = row;
+                        last = row.attachmentId();
+                    }
+                }
+                return peeked != null;
+            }
+
+            @Override
+            public WikiImportApi.ImportedAttachmentRow next() {
+                if (!hasNext()) {
+                    throw new NoSuchElementException();
+                }
+                WikiImportApi.ImportedAttachmentRow row = peeked;
+                peeked = null;
+                return row;
+            }
+        };
+    }
+
+    /** imported-attachments 한 줄기 — (첨부 id, 원장 id) 쌍 커서로 잇는다. */
+    private Iterator<WikiImportApi.ImportedAttachmentRow> attachmentCursor(long actor, long space) {
+        return new Iterator<>() {
+            private Iterator<WikiImportApi.ImportedAttachmentRow> page = List.<WikiImportApi.ImportedAttachmentRow>of()
+                    .iterator();
+            private Long after = 0L;
+            private Long afterOrigin = 0L;
+
+            @Override
+            public boolean hasNext() {
+                while (!page.hasNext() && after != null) {
+                    WikiImportApi.AttachmentKeyset next = wiki.importedAttachments(actor, space, after,
+                            afterOrigin == null ? 0 : afterOrigin, PAGE);
+                    page = next.rows().iterator();
+                    after = next.nextAfter();
+                    afterOrigin = next.nextAfterOrigin();
+                }
+                return page.hasNext();
+            }
+
+            @Override
+            public WikiImportApi.ImportedAttachmentRow next() {
+                if (!hasNext()) {
+                    throw new NoSuchElementException();
+                }
+                return page.next();
+            }
+        };
     }
 
     /** 위키 키셋 한 줄기(nextAfter로 잇는다). */

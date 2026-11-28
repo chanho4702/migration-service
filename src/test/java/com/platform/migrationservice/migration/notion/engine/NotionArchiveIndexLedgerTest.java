@@ -267,10 +267,11 @@ class NotionArchiveIndexLedgerTest extends WikiImportTestSupport {
         List<String> versions = jdbc.queryForList(
                 "SELECT version FROM flyway_schema_history WHERE success AND version IS NOT NULL "
                         + "ORDER BY installed_rank", String.class);
-        // 번호가 늘어도(V8 이후) 이 테스트를 고치지 않게 — 앞 여덟 개는 빈틈없이, 전체는 오름차순, V10(BE4)이 있다.
-        // V9(BE1 예약)가 아직 없으면 9 자리가 빈다 — 예약 번호라 빈틈으로 보지 않는다.
-        assertThat(versions).startsWith("1", "2", "3", "4", "5", "6", "7", "8").contains("10");
-        assertThat(versions.stream().map(Integer::parseInt).toList()).isSorted();
+        // 1부터 빈틈없이 순서대로(V9 BE1 · V10 BE4까지 들어온 뒤). 번호가 늘어도 이 테스트는 그대로 맞다.
+        assertThat(versions).hasSizeGreaterThanOrEqualTo(10);
+        for (int i = 0; i < versions.size(); i++) {
+            assertThat(versions.get(i)).isEqualTo(String.valueOf(i + 1));
+        }
         assertThat(jdbc.queryForObject("SELECT to_regclass('migration_archive_entry') IS NOT NULL", Boolean.class))
                 .isTrue();
     }

@@ -130,10 +130,16 @@ public class WikiImportClient implements WikiImportApi {
 
     @Override
     public void rewriteContent(long actorId, long pageId, String content, String changeNote) {
+        rewriteContent(actorId, pageId, content, changeNote, null);
+    }
+
+    @Override
+    public void rewriteContent(long actorId, long pageId, String content, String changeNote, Integer expectedVersion) {
         ObjectNode body = json.createObjectNode();
         body.put("content", content);
         body.put("bumpVersion", true);
         body.put("changeNote", changeNote);
+        putNullable(body, "expectedVersion", expectedVersion);
         send(jsonRequest("/pages/" + pageId + "/content", actorId, "PUT", body));
     }
 
@@ -401,16 +407,17 @@ public class WikiImportClient implements WikiImportApi {
     }
 
     @Override
-    public KeysetPage<ImportedAttachmentRow> importedAttachments(long actorId, long spaceId, long after, int limit) {
-        JsonNode n = parse(send(baseRequest("/spaces/" + spaceId + "/imported-attachments?after=" + after + "&limit="
-                + limit, actorId).GET().build()).body());
+    public AttachmentKeyset importedAttachments(long actorId, long spaceId, long after, long afterOrigin, int limit) {
+        JsonNode n = parse(send(baseRequest("/spaces/" + spaceId + "/imported-attachments?after=" + after
+                + "&afterOrigin=" + afterOrigin + "&limit=" + limit, actorId).GET().build()).body());
         List<ImportedAttachmentRow> rows = new ArrayList<>();
         for (JsonNode a : n.path("attachments")) {
             rows.add(new ImportedAttachmentRow(a.path("attachmentId").asLong(), a.path("pageId").asLong(),
                     a.path("importKey").asText(null), a.path("filename").asText(""), a.path("sizeBytes").asLong(),
                     a.path("sha256").asText(null)));
         }
-        return new KeysetPage<>(rows, n.hasNonNull("nextAfter") ? n.get("nextAfter").asLong() : null);
+        return new AttachmentKeyset(rows, n.hasNonNull("nextAfter") ? n.get("nextAfter").asLong() : null,
+                n.hasNonNull("nextAfterOrigin") ? n.get("nextAfterOrigin").asLong() : null);
     }
 
     @Override

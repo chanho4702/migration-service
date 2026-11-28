@@ -28,6 +28,8 @@ public class StagingVolume {
     private final long maxBytes;
     private final double highWatermark;
     private final AtomicLong trackedBytes = new AtomicLong();
+    /** 쓰기 전에 잡아 둔 자리(이 노드에서 진행 중인 스풀). 끝나면 실측값으로 바꿔 track한다(64 #6). */
+    private final AtomicLong reservedBytes = new AtomicLong();
 
     public StagingVolume(@Value("${platform.migration.staging-dir:./data/migration-staging}") String dir,
                          @Value("${platform.migration.staging-max-bytes:53687091200}") long maxBytes,
@@ -70,13 +72,56 @@ public class StagingVolume {
         trackedBytes.set(Math.max(0, value));
     }
 
+    public long reservedBytes() {
+        return reservedBytes.get();
+    }
+
+    /**
+     * 쓰기 전에 자리를 잡는다(Codex 64 #6). 추적값 + 예약 + 이번 몫이 상한을 넘거나, 이번 몫을 빼면 디스크 사용률이
+     * 상한 수위를 넘으면 거절한다 — 다 쓴 뒤에 세면 동시 스풀 여러 개가 상한을 몇 배로 넘는다.
+     */
+    public boolean tryReserve(long bytes) {
+        if (bytes <= 0) {
+            return true;
+        }
+        long free;
+        long total;
+        try {
+            Files.createDirectories(dir);
+            FileStore store = Files.getFileStore(dir);
+            free = store.getUsableSpace();
+            total = store.getTotalSpace();
+        } catch (IOException e) {
+            return false;
+        }
+        while (true) {
+            long reserved = reservedBytes.get();
+            if (trackedBytes.get() + reserved + bytes > maxBytes) {
+                return false;
+            }
+            if (total > 0 && 1.0 - (double) (free - reserved - bytes) / total >= highWatermark) {
+                return false;
+            }
+            if (reservedBytes.compareAndSet(reserved, reserved + bytes)) {
+                return true;
+            }
+        }
+    }
+
+    public void release(long bytes) {
+        if (bytes > 0) {
+            reservedBytes.addAndGet(-bytes);
+        }
+    }
+
     public Usage usage() {
         try {
             Files.createDirectories(dir);
             FileStore store = Files.getFileStore(dir);
-            return new Usage(trackedBytes.get(), maxBytes, store.getUsableSpace(), store.getTotalSpace());
+            return new Usage(trackedBytes.get() + reservedBytes.get(), maxBytes, store.getUsableSpace(),
+                    store.getTotalSpace());
         } catch (IOException e) {
-            return new Usage(trackedBytes.get(), maxBytes, 0, 0);
+            return new Usage(trackedBytes.get() + reservedBytes.get(), maxBytes, 0, 0);
         }
     }
 

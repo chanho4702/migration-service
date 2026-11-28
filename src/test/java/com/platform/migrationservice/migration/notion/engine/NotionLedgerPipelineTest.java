@@ -124,7 +124,7 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
         assertThat(tally.discovered()).isEqualTo(expected.pageCount());
 
         migrations.start(ADMIN, job.getId(), NOW);
-        worker.drain(job.getId(), 500, () -> NOW);
+        drain(job.getId());
 
         assertThat(jdbc.queryForList("SELECT status || ':' || stage || ':' || coalesce(last_error_code, '-') "
                 + "FROM migration_item WHERE job_id = ? AND status <> 'COMPLETED'", String.class, job.getId())).isEmpty();
@@ -172,7 +172,7 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
         MigrationJob again = exportJob("workspace-export");
         runner.runNow(again.getId(), NOW);
         migrations.start(ADMIN, again.getId(), NOW);
-        worker.drain(again.getId(), 500, () -> NOW);
+        drain(again.getId());
         assertThat(wiki.pageCount()).isEqualTo((int) expected.pageCount());
         assertThat(wiki.pages()).allSatisfy(page -> assertThat(page.revisions).hasSize(revisions.get(page.id)));
         // 다시 받지도 올리지도 않는다 — 이번 잡의 blob은 원본 그대로라 건너뛰고 잡은 마감된다
@@ -191,7 +191,7 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
         assertThat(tally.discovered()).isEqualTo(5);
 
         migrations.start(ADMIN, job.getId(), NOW);
-        worker.drain(job.getId(), 500, () -> NOW);
+        drain(job.getId());
 
         assertThat(items.findByJobIdAndStatusOrderByIdAsc(job.getId(), MigrationItemStatus.DEAD_LETTER)).isEmpty();
         assertThat(wiki.pageCount()).as(jdbc.queryForList("SELECT external_object_id || ':' || status || ':' || stage "
@@ -235,7 +235,7 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
         MigrationJob export = exportJob("workspace-shared");
         runner.runNow(export.getId(), NOW);
         migrations.start(ADMIN, export.getId(), NOW);
-        worker.drain(export.getId(), 500, () -> NOW);
+        drain(export.getId());
 
         assertThat(wiki.pageCount()).isEqualTo(5);
         assertThat(targetOf("workspace-shared", ids.child())).isEqualTo(child);
@@ -419,5 +419,14 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
         } catch (IOException exception) {
             throw new UncheckedIOException(exception);
         }
+    }
+
+    /**
+     * 시계를 호출마다 1분씩 흘려 drain한다. 노션 API의 429(공유 속도 제한·가짜 서버 3/s 창)는 항목을 Retry-After만큼
+     * 미루는데, 고정 시계면 그 항목이 영영 준비되지 않아 drain이 일찍 끝나고 결과가 실행마다 달라졌다(결정화).
+     */
+    private void drain(long jobId) {
+        java.util.concurrent.atomic.AtomicLong tick = new java.util.concurrent.atomic.AtomicLong();
+        worker.drain(jobId, 500, () -> NOW.plusSeconds(60 * tick.incrementAndGet()));
     }
 }

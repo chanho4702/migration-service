@@ -83,6 +83,45 @@ class DiscoveryResumeTest extends WikiImportTestSupport {
         assertThat(counters.read(job.getId()).total("PAGE")).isEqualTo(250);
     }
 
+    @Test
+    void 넘겨받힌_옛_발견의_늦은_배치와_마감은_버려진다() {
+        dc.seedGenerated(250);
+        MigrationJob job = job();
+        // 두 번째 목록 요청 중에 다른 실행이 발견을 넘겨받았다(토큰 교체).
+        dc.onListRequest = index -> {
+            if (index == 1) {
+                jdbc.update("UPDATE migration_job SET discovery_token = 'taken-over', discovery_owner = 'other' "
+                        + "WHERE id = ?", job.getId());
+            }
+        };
+
+        MigrationDiscoveryRunner.Tally tally = runner.runNow(job.getId(), NOW);
+
+        // 첫 묶음만 담겼고, 옛 실행은 DONE으로 마감하지 못했다(새 주인의 상태를 덮지 않는다).
+        assertThat(tally.discovered()).isEqualTo(100);
+        assertThat(counters.read(job.getId()).total("PAGE")).isEqualTo(100);
+        assertThat(state(job)).isEqualTo("RUNNING");
+        assertThat(jdbc.queryForObject("SELECT discovery_token FROM migration_job WHERE id = ?", String.class,
+                job.getId())).isEqualTo("taken-over");
+        dc.onListRequest = null;
+    }
+
+    @Test
+    void 형제_순서의_일시_장애는_삼키지_않고_발견을_실패시키며_이어서_돌면_그_부모부터_적는다() {
+        MigrationJob job = job(); // 기본 시드: 10001 → 10002 → 10003
+        dc.childFailures.set(100);
+
+        assertThatThrownBy(() -> runner.runNow(job.getId(), NOW)).isInstanceOf(MigrationStageException.class);
+        assertThat(state(job)).isEqualTo("FAILED");
+
+        dc.childFailures.set(0);
+        runner.runNow(job.getId(), NOW);
+
+        assertThat(state(job)).isEqualTo("DONE");
+        assertThat(jdbc.queryForObject("SELECT sibling_order FROM migration_item WHERE job_id = ? "
+                + "AND external_object_id = '10002'", Integer.class, job.getId())).isZero();
+    }
+
     private void resumeAfterFailure(int pages, int failAtListRequest) {
         dc.seedGenerated(pages);
         MigrationJob job = job();

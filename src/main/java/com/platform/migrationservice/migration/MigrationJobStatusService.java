@@ -42,6 +42,7 @@ public class MigrationJobStatusService {
     private final MigrationSourceRepository sources;
     private final StagingVolume staging;
     private final JdbcTemplate jdbc;
+    private final com.platform.migrationservice.migration.worker.MigrationFinalizer finalizer;
 
     public MigrationJobStatusResponse status(long userId, long jobId) {
         MigrationJob job = jobs.requireJobAccess(userId, jobId);
@@ -87,6 +88,7 @@ public class MigrationJobStatusService {
                 """, rs -> {
             issueTotals.put(rs.getString("severity"), rs.getLong("n"));
         }, jobId);
+        com.platform.migrationservice.migration.worker.MigrationFinalizer.State finalizeState = finalizer.state(jobId);
         return new MigrationJobStatusResponse(job.getId(), job.getProvider(), job.getStatus(), pausedReason,
                 new MigrationJobStatusResponse.Discovery((String) discovery.get("discovery_state"),
                         (String) discovery.get("discovery_error"), instant(discovery.get("discovery_started_at")),
@@ -96,7 +98,7 @@ public class MigrationJobStatusService {
                         usage.totalBytes(), acceptingBytes),
                 new MigrationJobStatusResponse.Issues(issueTotals.getOrDefault("ERROR", 0L),
                         issueTotals.getOrDefault("WARNING", 0L), issueTotals.getOrDefault("INFO", 0L)),
-                job.getStartedAt(), job.getCompletedAt());
+                job.getStartedAt(), job.getCompletedAt(), finalizeState.phase(), finalizeState.intendedStatus());
     }
 
     public MigrationIssuesResponse issues(long userId, long jobId, String code, Long after, int limit) {

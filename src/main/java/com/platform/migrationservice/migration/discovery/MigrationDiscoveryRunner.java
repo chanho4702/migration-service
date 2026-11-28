@@ -48,17 +48,28 @@ public class MigrationDiscoveryRunner {
     private final MigrationDiscoverySourceRegistry registry;
     private final MigrationWorkerProperties worker;
     private final org.springframework.beans.factory.ObjectProvider<DeltaScanListener> deltaListeners;
-    private final ExecutorService executor = Executors.newCachedThreadPool(runnable -> {
-        Thread thread = new Thread(runnable, "migration-discovery");
-        thread.setDaemon(true);
-        return thread;
-    });
+    /**
+     * 고정 크기 실행기 + 제한 큐(64 #10) — 잡이 수백 개여도 발견 스레드가 무한히 늘지 않는다. 넘치면 lease를 바로
+     * 만료시켜 정비 루프가 여유가 생길 때 넘겨받게 한다.
+     */
+    private final java.util.concurrent.ThreadPoolExecutor executor;
 
     public MigrationDiscoveryRunner(JdbcTemplate jdbc, PlatformTransactionManager transactionManager,
                                     MigrationJobRepository jobs, MigrationSourceRepository sources,
                                     MigrationItemIntake intake, MigrationDiscoverySourceRegistry registry,
                                     MigrationWorkerProperties worker,
-                                    org.springframework.beans.factory.ObjectProvider<DeltaScanListener> deltaListeners) {
+                                    org.springframework.beans.factory.ObjectProvider<DeltaScanListener> deltaListeners,
+                                    @org.springframework.beans.factory.annotation.Value("${platform.migration.discovery.threads:4}")
+                                    int threads,
+                                    @org.springframework.beans.factory.annotation.Value("${platform.migration.discovery.queue:32}")
+                                    int queue) {
+        this.executor = new java.util.concurrent.ThreadPoolExecutor(Math.max(1, threads), Math.max(1, threads),
+                60, java.util.concurrent.TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue<>(Math.max(1, queue)),
+                runnable -> {
+                    Thread thread = new Thread(runnable, "migration-discovery");
+                    thread.setDaemon(true);
+                    return thread;
+                });
         this.jdbc = jdbc;
         this.tx = new TransactionTemplate(transactionManager);
         this.jobs = jobs;
@@ -79,10 +90,10 @@ public class MigrationDiscoveryRunner {
      * 실패한 발견을 다시 누르면 마지막 체크포인트부터 잇는다.
      */
     public MigrationDiscoveryState request(long jobId, Instant now) {
-        if (!begin(jobId, now, null)) {
-            return MigrationDiscoveryState.RUNNING;
+        String token = begin(jobId, now, null);
+        if (token != null) {
+            submit(jobId, now, token);
         }
-        executor.execute(() -> runSafely(jobId, now, false));
         return MigrationDiscoveryState.RUNNING;
     }
 
@@ -91,10 +102,10 @@ public class MigrationDiscoveryRunner {
      * 끝나면 삭제 감지({@link DeltaScanListener})를 돌린다.
      */
     public MigrationDiscoveryState requestDelta(long jobId, long runId, Instant now) {
-        if (!begin(jobId, now, runId)) {
-            return MigrationDiscoveryState.RUNNING;
+        String token = begin(jobId, now, runId);
+        if (token != null) {
+            submit(jobId, now, token);
         }
-        executor.execute(() -> runSafely(jobId, now, false));
         return MigrationDiscoveryState.RUNNING;
     }
 
@@ -103,51 +114,83 @@ public class MigrationDiscoveryRunner {
      * 커밋 뒤 {@link #launchClaimed} 전에 죽어도 lease가 끝나면 정비 루프가 넘겨받는다.
      */
     public boolean claimDelta(long jobId, long runId, Instant now) {
-        return begin(jobId, now, runId);
+        return begin(jobId, now, runId) != null;
     }
 
     /** {@link #claimDelta}로 점유한 발견을 돌린다(커밋 뒤). */
     public void launchClaimed(long jobId, Instant now, boolean synchronous) {
+        // 점유 때 발급한 펜싱 토큰으로 돈다(64 #10) — 그 사이 넘겨받혔으면 첫 쓰기에서 멈춘다.
+        String token = jdbc.queryForObject("SELECT discovery_token FROM migration_job WHERE id = ?", String.class, jobId);
         if (synchronous) {
-            run(jobId, now, true);
+            run(jobId, now, true, token);
             return;
         }
-        executor.execute(() -> runSafely(jobId, now, false));
+        submit(jobId, now, token);
+    }
+
+    private void submit(long jobId, Instant now, String token) {
+        try {
+            executor.execute(() -> runSafely(jobId, now, false, token));
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            // 발견 스레드가 다 찼다 — lease를 바로 만료시켜 두면 정비 루프가 여유가 생길 때 이어받는다.
+            log.warn("발견 실행기가 가득 찼다 — 나중에 이어받는다: job={}", jobId);
+            jdbc.update("UPDATE migration_job SET discovery_lease_expires_at = ? WHERE id = ? AND discovery_token = ?",
+                    Timestamp.from(now), jobId, token);
+        }
     }
 
     /** 델타 발견을 지금 스레드에서(테스트·도구). */
     public Tally runDeltaNow(long jobId, long runId, Instant now) {
-        if (!begin(jobId, now, runId)) {
+        String token = begin(jobId, now, runId);
+        if (token == null) {
             throw new ConflictException("이 작업의 원본 발견이 이미 진행 중입니다");
         }
-        return run(jobId, now, true);
+        return run(jobId, now, true, token);
     }
 
     /** 같은 일을 지금 스레드에서 끝까지 한다(테스트·동기 호출). 실패는 그대로 던진다. */
     public Tally runNow(long jobId, Instant now) {
-        if (!begin(jobId, now, null)) {
+        String token = begin(jobId, now, null);
+        if (token == null) {
             throw new ConflictException("이 작업의 원본 발견이 이미 진행 중입니다");
         }
-        return run(jobId, now, true);
+        return run(jobId, now, true, token);
     }
 
-    /** lease가 만료된 RUNNING 발견을 이 노드가 넘겨받아 잇는다(정비 루프). */
+    /**
+     * lease가 만료된 RUNNING 발견을 이 노드가 넘겨받아 잇는다(정비 루프). 넘겨받을 때마다 새 토큰을 발급한다(64 #10) —
+     * 늦게 돌아온 옛 실행(같은 노드의 다른 스레드 포함)의 배치·커서 저장·마감은 토큰이 달라 버려진다. 실행기에 남은
+     * 자리만큼만 넘겨받는다.
+     */
     public int resumeExpired(Instant now) {
-        List<Long> taken = jdbc.queryForList("""
-                UPDATE migration_job SET discovery_owner = ?, discovery_lease_expires_at = ?,
-                       lock_version = lock_version + 1
-                 WHERE discovery_state = 'RUNNING' AND status IN ('PENDING', 'RUNNING')
-                   AND (discovery_lease_expires_at IS NULL OR discovery_lease_expires_at <= ?)
-                RETURNING id
-                """, Long.class, worker.workerId(), Timestamp.from(now.plus(worker.lease())), Timestamp.from(now));
-        for (Long jobId : taken) {
+        int free = executor.getMaximumPoolSize() - executor.getActiveCount() - executor.getQueue().size();
+        int taken = 0;
+        while (taken < free) {
+            String token = java.util.UUID.randomUUID().toString();
+            List<Long> rows = jdbc.queryForList("""
+                    UPDATE migration_job SET discovery_owner = ?, discovery_token = ?, discovery_lease_expires_at = ?,
+                           lock_version = lock_version + 1
+                     WHERE id = (SELECT id FROM migration_job
+                                  WHERE discovery_state = 'RUNNING' AND status IN ('PENDING', 'RUNNING')
+                                    AND (discovery_lease_expires_at IS NULL OR discovery_lease_expires_at <= ?)
+                                  ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
+                    RETURNING id
+                    """, Long.class, worker.workerId(), token, Timestamp.from(now.plus(worker.lease())),
+                    Timestamp.from(now));
+            if (rows.isEmpty()) {
+                break;
+            }
+            long jobId = rows.get(0);
             log.info("만료된 발견을 넘겨받아 체크포인트부터 잇는다: job={}", jobId);
-            executor.execute(() -> runSafely(jobId, Instant.now(), false));
+            submit(jobId, Instant.now(), token);
+            taken++;
         }
-        return taken.size();
+        return taken;
     }
 
-    private boolean begin(long jobId, Instant now, Long deltaRun) {
+    /** @return 이 실행의 펜싱 토큰, 이미 살아 있는 발견이 있으면 null */
+    private String begin(long jobId, Instant now, Long deltaRun) {
+        String token = java.util.UUID.randomUUID().toString();
         Boolean started = tx.execute(status -> {
             MigrationJob job = jobs.findByIdForUpdate(jobId)
                     .orElseThrow(() -> new NotFoundException("마이그레이션 작업을 찾을 수 없습니다: " + jobId));
@@ -179,32 +222,39 @@ public class MigrationDiscoveryRunner {
                     """, jobId, deltaRun == null ? null : String.valueOf(deltaRun));
             jdbc.update("""
                     UPDATE migration_job SET discovery_state = 'RUNNING', discovery_error = NULL,
-                           discovery_owner = ?, discovery_lease_expires_at = ?, discovery_started_at = ?,
-                           discovery_finished_at = NULL, lock_version = lock_version + 1
+                           discovery_owner = ?, discovery_token = ?, discovery_lease_expires_at = ?,
+                           discovery_started_at = ?, discovery_finished_at = NULL, lock_version = lock_version + 1
                      WHERE id = ?
-                    """, worker.workerId(), Timestamp.from(now.plus(worker.lease())), Timestamp.from(now), jobId);
+                    """, worker.workerId(), token, Timestamp.from(now.plus(worker.lease())), Timestamp.from(now), jobId);
             return true;
         });
-        return Boolean.TRUE.equals(started);
+        return Boolean.TRUE.equals(started) ? token : null;
     }
 
-    private void runSafely(long jobId, Instant now, boolean rethrow) {
+    private void runSafely(long jobId, Instant now, boolean rethrow, String token) {
         try {
-            run(jobId, now, rethrow);
+            run(jobId, now, rethrow, token);
         } catch (RuntimeException e) {
             log.warn("발견 실패: job={}", jobId, e);
         }
     }
 
-    private Tally run(long jobId, Instant now, boolean synchronous) {
+    /** 넘겨받혀 토큰이 바뀌었다 — 이 실행은 조용히 멈춘다(마감·커서 저장 없이). */
+    static final class FencedOut extends RuntimeException {
+        FencedOut() {
+            super("discovery token superseded", null, false, false);
+        }
+    }
+
+    private Tally run(long jobId, Instant now, boolean synchronous, String token) {
         MigrationJob job = jobs.findById(jobId).orElseThrow();
         MigrationDiscoverySource source = registry.find(job.getProvider()).orElse(null);
         if (source == null) {
-            finish(jobId, MigrationDiscoveryState.FAILED, SOURCE_UNSUPPORTED, now);
+            finish(jobId, MigrationDiscoveryState.FAILED, SOURCE_UNSUPPORTED, now, token);
             throw MigrationStageException.permanent(SOURCE_UNSUPPORTED);
         }
         Long deltaRun = deltaRunOf(jobId);
-        Context context = new Context(jobId, now, sources.findById(jobId).orElse(null), deltaRun);
+        Context context = new Context(jobId, now, sources.findById(jobId).orElse(null), deltaRun, token);
         while (true) {
             try {
                 source.discover(context);
@@ -216,10 +266,16 @@ public class MigrationDiscoveryRunner {
                     // 원본 목록을 끝까지 훑었다 — 이번 실행에서 못 본 문서를 센다(삭제 후보는 2회 연속부터).
                     deltaListeners.orderedStream().forEach(listener -> listener.scanned(jobId, deltaRun, now, context.enqueued.get()));
                 }
-                finish(jobId, MigrationDiscoveryState.DONE, null, now);
+                if (!finish(jobId, MigrationDiscoveryState.DONE, null, now, token)) {
+                    log.info("발견을 끝냈지만 다른 실행이 넘겨받았다 — 마감을 버린다: job={}", jobId);
+                    return context.tally();
+                }
                 recordCount(jobId, now);
                 log.info("발견 완료: job={} 이번 실행 발견={} 신규={}", jobId,
                         context.discovered.get(), context.enqueued.get());
+                return context.tally();
+            } catch (FencedOut e) {
+                log.info("발견이 다른 실행에 넘어갔다 — 이 실행을 멈춘다: job={}", jobId);
                 return context.tally();
             } catch (MigrationStageException e) {
                 if (e.getKind() == MigrationStageException.Kind.THROTTLED && !synchronous) {
@@ -230,10 +286,10 @@ public class MigrationDiscoveryRunner {
                     }
                     continue;
                 }
-                finish(jobId, MigrationDiscoveryState.FAILED, e.getCode(), now);
+                finish(jobId, MigrationDiscoveryState.FAILED, e.getCode(), now, token);
                 throw e;
             } catch (RuntimeException e) {
-                finish(jobId, MigrationDiscoveryState.FAILED, UNEXPECTED, now);
+                finish(jobId, MigrationDiscoveryState.FAILED, UNEXPECTED, now, token);
                 throw e;
             }
         }
@@ -262,12 +318,13 @@ public class MigrationDiscoveryRunner {
         return rows.isEmpty() || rows.get(0) == null ? null : Long.valueOf(rows.get(0));
     }
 
-    private void finish(long jobId, MigrationDiscoveryState state, String error, Instant now) {
-        jdbc.update("""
+    private boolean finish(long jobId, MigrationDiscoveryState state, String error, Instant now, String token) {
+        return jdbc.update("""
                 UPDATE migration_job SET discovery_state = ?, discovery_error = ?, discovery_owner = NULL,
-                       discovery_lease_expires_at = NULL, discovery_finished_at = ?, lock_version = lock_version + 1
-                 WHERE id = ? AND discovery_owner = ?
-                """, state.name(), error, Timestamp.from(now), jobId, worker.workerId());
+                       discovery_token = NULL, discovery_lease_expires_at = NULL, discovery_finished_at = ?,
+                       lock_version = lock_version + 1
+                 WHERE id = ? AND discovery_token = ?
+                """, state.name(), error, Timestamp.from(now), jobId, token) == 1;
     }
 
     private void recordCount(long jobId, Instant now) {
@@ -293,13 +350,29 @@ public class MigrationDiscoveryRunner {
         private final AtomicInteger discovered = new AtomicInteger();
         private final AtomicInteger enqueued = new AtomicInteger();
         private final Long deltaRun;
+        private final String token;
         private long lastBeat = System.nanoTime();
 
-        Context(long jobId, Instant now, MigrationSource source, Long deltaRun) {
+        Context(long jobId, Instant now, MigrationSource source, Long deltaRun, String token) {
             this.jobId = jobId;
             this.now = now;
             this.source = source;
             this.deltaRun = deltaRun;
+            this.token = token;
+        }
+
+        /**
+         * 이 실행이 아직 발견의 주인인가 — 쓰기 트랜잭션 안에서 잡 행을 FOR SHARE로 잡고 본다(넘겨받기 UPDATE와
+         * 직렬화). 아니면 {@link FencedOut}으로 멈춘다.
+         */
+        private void requireOwnership() {
+            List<Long> held = jdbc.queryForList("""
+                    SELECT id FROM migration_job WHERE id = ? AND discovery_token = ? AND discovery_state = 'RUNNING'
+                       FOR SHARE
+                    """, Long.class, jobId, token);
+            if (held.isEmpty()) {
+                throw new FencedOut();
+            }
         }
 
         Tally tally() {
@@ -340,6 +413,7 @@ public class MigrationDiscoveryRunner {
         @Override
         public int accept(String cursorKey, String nextCursor, List<DiscoveredItem> batch) {
             Integer added = tx.execute(status -> {
+                requireOwnership();
                 int inserted = deltaRun == null ? intake.upsertBatch(jobId, batch)
                         : intake.upsertDelta(jobId, deltaRun, batch);
                 saveCursor(cursorKey, nextCursor, false, batch.size());
@@ -353,13 +427,19 @@ public class MigrationDiscoveryRunner {
 
         @Override
         public int acceptBlobs(List<DiscoveredBlob> blobs) {
-            Integer skipped = tx.execute(status -> intake.upsertBlobs(jobId, blobs));
+            Integer skipped = tx.execute(status -> {
+                requireOwnership();
+                return intake.upsertBlobs(jobId, blobs);
+            });
             return skipped == null ? 0 : skipped;
         }
 
         @Override
         public void markDone(String cursorKey, String finalCursor) {
-            saveCursor(cursorKey, finalCursor, true, 0);
+            tx.executeWithoutResult(status -> {
+                requireOwnership();
+                saveCursor(cursorKey, finalCursor, true, 0);
+            });
         }
 
         @Override
@@ -381,13 +461,13 @@ public class MigrationDiscoveryRunner {
                 lastBeat = nanos;
                 return jdbc.update("""
                         UPDATE migration_job SET discovery_lease_expires_at = ?
-                         WHERE id = ? AND discovery_owner = ? AND discovery_state = 'RUNNING' AND status IN ('PENDING', 'RUNNING')
-                        """, Timestamp.from(Instant.now().plus(worker.lease())), jobId, worker.workerId()) == 1;
+                         WHERE id = ? AND discovery_token = ? AND discovery_state = 'RUNNING' AND status IN ('PENDING', 'RUNNING')
+                        """, Timestamp.from(Instant.now().plus(worker.lease())), jobId, token) == 1;
             }
             Integer alive = jdbc.queryForObject("""
                     SELECT count(*) FROM migration_job
-                     WHERE id = ? AND discovery_owner = ? AND discovery_state = 'RUNNING' AND status IN ('PENDING', 'RUNNING')
-                    """, Integer.class, jobId, worker.workerId());
+                     WHERE id = ? AND discovery_token = ? AND discovery_state = 'RUNNING' AND status IN ('PENDING', 'RUNNING')
+                    """, Integer.class, jobId, token);
             return alive != null && alive == 1;
         }
 

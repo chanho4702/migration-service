@@ -39,6 +39,9 @@ public class ImportedPageWriter {
     static final int REVISION_CHUNK_COUNT = 100;
     static final long REVISION_CHUNK_BYTES = 8L * 1024 * 1024;
 
+    /** 위키 리비전 보관 개수에 맞춰 가장 오래된 이력을 뺐다. */
+    public static final String HISTORY_TRIMMED = "HISTORY_TRIMMED_TO_KEEP_COUNT";
+
     private final WikiImportApi wiki;
     private final com.platform.migrationservice.wiki.WikiUploadClient wikiInfo;
 
@@ -57,7 +60,14 @@ public class ImportedPageWriter {
 
         List<WikiImportApi.NewRevision> revisions = new ArrayList<>();
         int version = 1;
-        for (ImportedRevision revision : source.history()) {
+        List<ImportedRevision> history = source.history();
+        Integer keep = wikiInfo.info(actorId).revisionKeepCount();
+        if (keep != null && keep >= 1 && history.size() > keep - 1) {
+            // 현재본 리비전도 보관 개수에 든다 — 이력 자리는 keep-count − 1까지(E-2.5, 위키 400). 가장 오래된 판부터 뺀다.
+            history = history.subList(history.size() - (keep - 1), history.size());
+            issues.add(MigrationStageIssue.warning(HISTORY_TRIMMED, "page:" + source.externalObjectId()));
+        }
+        for (ImportedRevision revision : history) {
             String revisionTitle = revision.title() == null || revision.title().isBlank()
                     ? title
                     : truncateTitle(revision.title(), source.externalObjectId(), new ArrayList<>());

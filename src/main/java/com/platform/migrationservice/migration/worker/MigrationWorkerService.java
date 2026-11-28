@@ -67,28 +67,22 @@ public class MigrationWorkerService {
     private final MigrationObjectMappingWriter objectMappings;
     private final MigrationRetryPolicy retryPolicy;
     private final MigrationWorkerProperties properties;
-    private final MigrationLinkFixupService linkFixup;
+    private final MigrationFinalizer finalizer;
     private final MigrationJobIssueWriter jobIssues;
     private final JdbcTemplate jdbc;
     private final MigrationMetrics metrics;
     private final MigrationPayloadStore payloads;
     private final com.platform.migrationservice.wiki.WikiImportApi wiki;
     private final TransactionTemplate tx;
-    private final boolean linkFixupAsync;
-    private final ExecutorService linkFixupExecutor = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "migration-link-fixup");
-        thread.setDaemon(true);
-        return thread;
-    });
 
     public MigrationWorkerService(MigrationJobRepository jobs, MigrationLedger ledger, MigrationCounters counters,
                                   MigrationIssueRecorder issues, MigrationObjectMappingWriter objectMappings,
                                   MigrationRetryPolicy retryPolicy, MigrationWorkerProperties properties,
-                                  MigrationLinkFixupService linkFixup, MigrationJobIssueWriter jobIssues,
+                                  @org.springframework.context.annotation.Lazy MigrationFinalizer finalizer,
+                                  MigrationJobIssueWriter jobIssues,
                                   JdbcTemplate jdbc, MigrationMetrics metrics, MigrationPayloadStore payloads,
                                   com.platform.migrationservice.wiki.WikiImportApi wiki,
-                                  PlatformTransactionManager transactionManager,
-                                  @Value("${platform.migration.worker.link-fixup-async:true}") boolean linkFixupAsync) {
+                                  PlatformTransactionManager transactionManager) {
         this.jobs = jobs;
         this.ledger = ledger;
         this.counters = counters;
@@ -96,14 +90,13 @@ public class MigrationWorkerService {
         this.objectMappings = objectMappings;
         this.retryPolicy = retryPolicy;
         this.properties = properties;
-        this.linkFixup = linkFixup;
+        this.finalizer = finalizer;
         this.jobIssues = jobIssues;
         this.jdbc = jdbc;
         this.metrics = metrics;
         this.payloads = payloads;
         this.wiki = wiki;
         this.tx = new TransactionTemplate(transactionManager);
-        this.linkFixupAsync = linkFixupAsync;
     }
 
     /** 풀 구분 없이 하나를 점유한다(동기 경로). */
@@ -250,6 +243,9 @@ public class MigrationWorkerService {
                 || job.getDiscoveryState() == MigrationDiscoveryState.RUNNING) {
             return Optional.empty();
         }
+        if (finalizer.isFinalizing(jobId)) {
+            return Optional.empty(); // 이미 마무리 중이다(정비 루프가 다시 불러도 단계를 처음으로 돌리지 않는다)
+        }
         // 잠금을 잡은 뒤 다시 본다 — 그 사이 발견이 항목을 더 넣었을 수 있다.
         snapshot = counters.read(jobId);
         if (snapshot.active() > 0) {
@@ -260,94 +256,14 @@ public class MigrationWorkerService {
         long dead = snapshot.count("PAGE", MigrationItemStatus.DEAD_LETTER);
         long skipped = snapshot.count("PAGE", MigrationItemStatus.SKIPPED);
         long deadBlobs = snapshot.count("BLOB", MigrationItemStatus.DEAD_LETTER);
-        if (dead > 0) {
-            job.fail(now);
-        } else if (skipped > 0 || deadBlobs > 0) {
-            job.completeWithWarnings(now);
-        } else {
-            job.complete(now);
-        }
-        jobs.saveAndFlush(job);
-        jdbc.update("UPDATE migration_run SET status = ?, completed_at = ? WHERE job_id = ? AND completed_at IS NULL",
-                job.getStatus().name(), java.sql.Timestamp.from(now), jobId);
-        forgetCredentials(job, now);
-        log.info("이관 잡 마감: job={} status={} deadLetters={}", jobId, job.getStatus(), dead);
-        scheduleLinkFixup(jobId);
-        return Optional.of(job.getStatus());
-    }
-
-    /**
-     * 잡이 끝났으니 임시 링크를 마저 잇는다(M2 §4.2). **커밋 뒤에** 돈다. 운영에서는 전용 스레드로
-     * 넘겨 마감을 부른 스레드(정비 루프)를 몇 시간씩 붙잡지 않는다(S-45 — 원장화는 W5).
-     */
-    private void scheduleLinkFixup(long jobId) {
-        Runnable task = () -> runLinkFixup(jobId);
-        Runnable dispatch = linkFixupAsync ? () -> linkFixupExecutor.execute(task) : task;
-        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
-            dispatch.run();
-            return;
-        }
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCommit() {
-                dispatch.run();
-            }
-        });
-    }
-
-    /** 끝난 잡의 원본 자격증명 파기(옵션 forgetCredentials, 기본 true, C-8). 같은 트랜잭션. */
-    private void forgetCredentials(MigrationJob job, Instant now) {
-        if (MigrationJobOptions.parse(job.getOptionsJson()).forgetCredentials()) {
-            jdbc.update("""
-                    UPDATE migration_source SET auth_token = NULL, credentials_forgotten_at = ?, updated_at = now(),
-                           lock_version = lock_version + 1
-                     WHERE job_id = ? AND auth_token IS NOT NULL
-                    """, java.sql.Timestamp.from(now), job.getId());
-        }
-        // 링크 정리 + 7일 뒤 마크다운 산출물까지 지운다(S-09).
-        job.schedulePayloadPurge(now.plus(Duration.ofDays(7)));
-        jobs.saveAndFlush(job);
-    }
-
-    private void runLinkFixup(long jobId) {
-        try {
-            linkFixup.run(jobId);
-        } catch (RuntimeException exception) {
-            log.warn("이관 링크 정리에 실패했다 — 잡 결과는 그대로 둔다: job={}", jobId, exception);
-            jobIssues.record(jobId, MigrationIssueSeverity.ERROR,
-                    MigrationJobIssueWriter.LINK_FIXUP_FAILED, "job:" + jobId);
-        }
-        reindexDeferred(jobId);
-    }
-
-    /**
-     * 색인을 보류한 잡이면 대상 스페이스마다 재색인 한 번(E-2.8, S-50). 링크 정리 성패와 무관하게 부른다 —
-     * 안 부르면 옮긴 문서가 검색에 영영 안 잡힌다. 실패는 잡 이슈로 남긴다(관리자가 다시 돌릴 수 있게).
-     */
-    void reindexDeferred(long jobId) {
-        MigrationJob job = jobs.findById(jobId).orElse(null);
-        if (job == null || job.getMode() != MigrationJobMode.IMPORT
-                || !MigrationJobOptions.parse(job.getOptionsJson()).deferIndexing()) {
-            return;
-        }
-        if (counters.read(jobId).count("PAGE", MigrationItemStatus.COMPLETED) == 0) {
-            return; // 위키에 쓴 문서가 없다 — 다시 색인할 것도 없다
-        }
-        java.util.Set<Long> spaces = new java.util.LinkedHashSet<>();
-        if (job.getTargetSpaceId() != null) {
-            spaces.add(job.getTargetSpaceId());
-        }
-        spaces.addAll(jdbc.queryForList(
-                "SELECT target_space_id FROM migration_space_mapping WHERE job_id = ? AND target_space_id IS NOT NULL",
-                Long.class, jobId));
-        for (Long spaceId : spaces) {
-            try {
-                wiki.reindexSpace(job.getRequestedBy(), spaceId);
-            } catch (RuntimeException e) {
-                log.warn("마감 재색인 요청 실패: job={} space={}", jobId, spaceId, e);
-                jobIssues.record(jobId, MigrationIssueSeverity.ERROR, REINDEX_FAILED, "space:" + spaceId);
-            }
-        }
+        MigrationJobStatus outcome = dead > 0 ? MigrationJobStatus.FAILED
+                : skipped > 0 || deadBlobs > 0 ? MigrationJobStatus.COMPLETED_WITH_WARNINGS
+                : MigrationJobStatus.COMPLETED;
+        // 내구성 마감(64 #2): 여기서 terminal로 바꾸지 않는다. 결말을 정해 두고 링크 정리 → 대조 → 재색인을 원장에서
+        // 돌린 뒤(MigrationFinalizer) 마지막 펜싱 트랜잭션에서 status·자격증명 파기를 한다.
+        finalizer.begin(jobId, outcome, now);
+        log.info("이관 잡 항목 소진 — 마무리 시작: job={} outcome={} deadLetters={}", jobId, outcome, dead);
+        return Optional.of(MigrationJobStatus.RUNNING);
     }
 
     /**

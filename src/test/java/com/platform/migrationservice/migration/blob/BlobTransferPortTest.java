@@ -101,6 +101,9 @@ class BlobTransferPortTest extends WikiImportTestSupport {
 
     @Autowired JdbcTemplate jdbc;
     @Autowired BlobTransferService transfer;
+    @Autowired com.platform.migrationservice.migration.ledger.LeaseHeartbeat heartbeat;
+    @Autowired BlobSpoolSweeper sweeper;
+    @Autowired com.platform.migrationservice.migration.staging.StagingVolume staging;
     @Autowired BlobTransferPort port;
     @Autowired BlobLedger blobs;
     @Autowired WikiUploadClient uploads;
@@ -229,6 +232,104 @@ class BlobTransferPortTest extends WikiImportTestSupport {
         assertThat(reopened.status()).isEqualTo("PENDING");
         assertThat(reopened.actualSha256()).isNull();
         assertThat(reopened.targetAttachmentId()).as("같은 위키 첨부의 새 버전으로 올린다").isNotNull();
+    }
+
+    @Test
+    void 부모_항목_점유를_잃은_노드의_늦은_blob_쓰기는_0건으로_멈춘다() {
+        long size = 4096;
+        long blobId = register("f.bin", "{\"kind\":\"SYNTH\",\"seed\":8,\"size\":" + size + "}", size);
+        long itemId = jdbc.queryForObject("SELECT item_id FROM migration_blob WHERE job_id = ? AND id = ?", Long.class,
+                job.getId(), blobId);
+        claim(itemId, "new-owner");
+        try {
+            BlobFence.set(job.getId(), itemId, "old-owner");
+            assertThatThrownBy(() -> port.stage(job.getId(), blobId)).isInstanceOf(MigrationStageException.class)
+                    .satisfies(e -> assertThat(((MigrationStageException) e).getCode()).isEqualTo(BlobFence.LOST));
+            assertThat(blobs.find(job.getId(), blobId).orElseThrow().actualSha256()).as("새 소유자 상태를 덮지 않았다")
+                    .isNull();
+
+            BlobFence.set(job.getId(), itemId, "new-owner");
+            assertThat(port.stage(job.getId(), blobId).sha256()).isEqualTo(SyntheticBytes.sha256(8, size));
+        } finally {
+            BlobFence.clear();
+        }
+    }
+
+    @Test
+    void 배치로_집어_차례를_기다리는_항목도_하트비트가_lease를_늘리고_잃어도_스레드를_깨우지_않는다() {
+        long itemId = jdbc.queryForObject("SELECT id FROM migration_item WHERE job_id = ? LIMIT 1", Long.class,
+                job.getId());
+        claim(itemId, "tok-1");
+        var queued = heartbeat.holdQueued("migration_item", job.getId(), itemId, "tok-1");
+        java.time.Instant until = java.time.Instant.now().plusSeconds(3600);
+        heartbeat.beat(until);
+        assertThat(jdbc.queryForObject("SELECT lease_expires_at > now() + interval '30 minutes' FROM migration_item "
+                + "WHERE job_id = ? AND id = ?", Boolean.class, job.getId(), itemId)).isTrue();
+
+        // 다른 노드가 회수했다 — 기다리던 점유는 잃은 것으로 표시되지만 지금 스레드는 깨우지 않는다.
+        claim(itemId, "tok-2");
+        heartbeat.beat(until);
+        assertThat(queued.isLost()).isTrue();
+        assertThat(Thread.currentThread().isInterrupted()).isFalse();
+        queued.close();
+    }
+
+    @Test
+    void 스풀_청소는_끝난_첨부와_죽은_쓰기와_끝난_잡을_지우고_진행_중인_것은_남긴다() throws Exception {
+        long open = register("open.bin", "{\"kind\":\"SYNTH\",\"seed\":1,\"size\":10}", 10);
+        long done = register("done.bin", "{\"kind\":\"SYNTH\",\"seed\":2,\"size\":10}", 10);
+        jdbc.update("UPDATE migration_blob SET status = 'DEAD_LETTER', dead_lettered_at = now(), last_error_code = 'X' "
+                + "WHERE job_id = ? AND id = ?", job.getId(), done);
+        java.nio.file.Path dir = staging.dir().resolve("blobs").resolve(String.valueOf(job.getId()));
+        java.nio.file.Files.createDirectories(dir);
+        java.nio.file.Path openSpool = java.nio.file.Files.write(dir.resolve(open + ".bin"), new byte[100]);
+        java.nio.file.Path doneSpool = java.nio.file.Files.write(dir.resolve(done + ".bin"), new byte[200]);
+        java.nio.file.Path freshPart = java.nio.file.Files.write(dir.resolve("777.bin.part"), new byte[30]);
+        java.nio.file.Path stalePart = java.nio.file.Files.write(dir.resolve("778.bin.part"), new byte[40]);
+        java.nio.file.Files.setLastModifiedTime(stalePart,
+                java.nio.file.attribute.FileTime.from(java.time.Instant.now().minusSeconds(3600)));
+        // 끝난 잡의 디렉터리는 통째로.
+        MigrationJob finished = jobs.save(MigrationJob.create(MigrationProvider.NOTION, "ws-2", 1L, ACTOR,
+                MigrationJobMode.IMPORT));
+        jdbc.update("UPDATE migration_job SET status = 'CANCELLED', completed_at = now(), started_at = now() WHERE id = ?",
+                finished.getId());
+        java.nio.file.Path finishedDir = staging.dir().resolve("blobs").resolve(String.valueOf(finished.getId()));
+        java.nio.file.Files.createDirectories(finishedDir);
+        java.nio.file.Files.write(finishedDir.resolve("5.bin"), new byte[50]);
+        jdbc.update("UPDATE migration_job SET status = 'RUNNING', started_at = now() WHERE id = ?", job.getId());
+
+        BlobSpoolSweeper.Result result = sweeper.sweep(java.time.Instant.now());
+
+        assertThat(openSpool).exists();
+        assertThat(freshPart).exists();
+        assertThat(doneSpool).doesNotExist();
+        assertThat(stalePart).doesNotExist();
+        assertThat(finishedDir).doesNotExist();
+        assertThat(result.remainingBytes()).isGreaterThanOrEqualTo(130);
+        assertThat(result.deletedBytes()).as("다른 테스트가 남긴 끝난 잡 스풀도 함께 지워질 수 있다").isGreaterThanOrEqualTo(200 + 40 + 50);
+        java.nio.file.Files.deleteIfExists(openSpool);
+        java.nio.file.Files.deleteIfExists(freshPart);
+    }
+
+    @Test
+    void 스테이징은_쓰기_전에_자리를_잡고_상한을_넘는_예약은_거절한다() {
+        var volume = new com.platform.migrationservice.migration.staging.StagingVolume(
+                staging.dir().toString(), 100, 1.0);
+        assertThat(volume.tryReserve(60)).isTrue();
+        assertThat(volume.tryReserve(50)).as("추적 0 + 예약 60 + 50 > 100").isFalse();
+        assertThat(volume.usage().usedBytes()).isEqualTo(60);
+        volume.release(60);
+        volume.track(30);
+        assertThat(volume.tryReserve(70)).isTrue();
+        assertThat(volume.tryReserve(1)).isFalse();
+    }
+
+    private void claim(long itemId, String token) {
+        jdbc.update("""
+                UPDATE migration_item SET status = 'RUNNING', claimed_by = 'test', claim_token = ?,
+                       lease_expires_at = now() + interval '2 minutes'
+                 WHERE job_id = ? AND id = ?
+                """, token, job.getId(), itemId);
     }
 
     private long register(String filename, String locator, long size) {

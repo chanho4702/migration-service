@@ -99,6 +99,10 @@ public class FakeWikiImportServer {
         partSizeBytes = 5L * 1024 * 1024;
         goneAtPart = 0;
         failAtPart = 0;
+        busyAtPart = 0;
+        revisionKeepCount = 100;
+        busyTimes.set(0);
+        sessionGets.set(0);
         verifyAsync = false;
         legacyStorageInfo = false;
         commentOrigins.clear();
@@ -330,6 +334,10 @@ public class FakeWikiImportServer {
             }
         }
         Integer historySlots = body.hasNonNull("historySlots") ? body.get("historySlots").asInt() : null;
+        if (historySlots != null && historySlots > revisionKeepCount - 1) {
+            respondError(exchange, 400, "historySlots는 리비전 보관 개수 - 1 이하여야 합니다");
+            return;
+        }
         if (historySlots != null && body.path("revisions").size() > 0) {
             respondError(exchange, 400, "revisions와 historySlots는 함께 보낼 수 없습니다");
             return;
@@ -413,6 +421,16 @@ public class FakeWikiImportServer {
         JsonNode body = readJson(exchange);
         String content = body.path("content").asText("");
         boolean changed = !content.equals(page.content);
+        // E-2.5: 같은 본문이면 버전과 무관하게 no-op. 본문이 다르고 expectedVersion이 현재와 다르면 409.
+        if (changed && body.hasNonNull("expectedVersion") && body.get("expectedVersion").asInt() != page.version) {
+            respondError(exchange, 409, "다른 사용자가 먼저 수정했습니다 (현재 버전 " + page.version + ", 요청 "
+                    + body.get("expectedVersion").asInt() + ")");
+            return;
+        }
+        if (!changed) {
+            respond(exchange, 200, "{\"pageId\":" + pageId + ",\"version\":" + page.version + ",\"changed\":false}");
+            return;
+        }
         if (body.path("bumpVersion").asBoolean(false)) {
             page.content = content;
             page.version++;
@@ -682,6 +700,19 @@ public class FakeWikiImportServer {
     public volatile long partSizeBytes = 5L * 1024 * 1024;
     /** 이 번호의 파트를 받는 순간 저장소가 업로드를 지운 것처럼(UPLOAD_GONE) 만든다(한 번). */
     public volatile int goneAtPart;
+    /** 이 파트를 "다른 요청이 쓰는 중"(409, 세션은 OPEN)으로 busyTimes번 거절한다(E-2.3 파트 잠금). */
+    public volatile int busyAtPart;
+    public final java.util.concurrent.atomic.AtomicInteger busyTimes = new java.util.concurrent.atomic.AtomicInteger();
+    /** 가짜 원장 id — 키마다 결정적이고 양수(정렬 키). */
+    private static long originIdOf(String key) {
+        return (key.hashCode() & 0x7fffffffL) + 1;
+    }
+
+    /** 위키 리비전 보관 개수(storage-info) — historySlots 상한은 이 값 − 1(E-2.5). */
+    public volatile int revisionKeepCount = 100;
+
+    /** GET /uploads/{id} 호출 수(presigned TTL 연장 조회 확인). */
+    public final java.util.concurrent.atomic.AtomicInteger sessionGets = new java.util.concurrent.atomic.AtomicInteger();
     /** 이 번호의 파트에 503을 한 번 준다(전송 중단 흉내). */
     public volatile int failAtPart;
     /** complete에 202 VERIFYING을 주고 다음 조회에서 COMPLETED로. */
@@ -756,7 +787,7 @@ public class FakeWikiImportServer {
                     + ",\"presignTtlSeconds\":900,\"maxAttachmentBytes\":53687091200"
                     + ",\"rawMaxBytes\":" + rawMaxBytes + ",\"partSizeBytes\":" + partSizeBytes
                     + ",\"minPartSizeBytes\":5242880,\"maxPartSizeBytes\":536870912,\"maxParts\":10000"
-                    + ",\"sessionTtlSeconds\":259200,\"importConcurrency\":16,\"revisionKeepCount\":100"
+                    + ",\"sessionTtlSeconds\":259200,\"importConcurrency\":16,\"revisionKeepCount\":" + revisionKeepCount
                     + ",\"usableBytes\":null}");
             return true;
         }
@@ -776,6 +807,7 @@ public class FakeWikiImportServer {
                 return true;
             }
             if (segments.length == 2 && method.equals("GET")) {
+                sessionGets.incrementAndGet();
                 if (session.verifying) {
                     session.verifying = false;
                     session.status = "COMPLETED";
@@ -926,6 +958,11 @@ public class FakeWikiImportServer {
             session.failure = "UPLOAD_GONE: 저장소가 미완료 업로드를 지웠습니다";
             exchange.getRequestBody().readAllBytes();
             respondError(exchange, 409, "업로드가 저장소에서 사라졌습니다(UPLOAD_GONE)");
+            return;
+        }
+        if (busyAtPart != 0 && n == busyAtPart && busyTimes.getAndUpdate(t -> Math.max(0, t - 1)) > 0) {
+            exchange.getRequestBody().readAllBytes();
+            respondError(exchange, 409, "파트 " + n + "을(를) 다른 요청이 쓰는 중입니다 — 잠시 후 다시 보내세요");
             return;
         }
         if (failAtPart != 0 && n == failAtPart) {
@@ -1380,28 +1417,40 @@ public class FakeWikiImportServer {
                     return true;
                 }
                 case "imported-attachments" -> {
+                    // (첨부 id, 원장 id) 쌍 커서(E-2.14) — 한 첨부에 키가 여럿이면 행도 여럿.
                     long after = Long.parseLong(queryParam(exchange, "after").isBlank() ? "0" : queryParam(exchange, "after"));
+                    long afterOrigin = Long.parseLong(queryParam(exchange, "afterOrigin").isBlank() ? "0"
+                            : queryParam(exchange, "afterOrigin"));
                     int limit = Integer.parseInt(queryParam(exchange, "limit").isBlank() ? "500" : queryParam(exchange, "limit"));
-                    Map<Long, String> keyById = new java.util.HashMap<>();
-                    attachmentOrigins.forEach((k, v) -> keyById.put(v, k));
-                    List<String[]> rows = new ArrayList<>();
+                    Map<Long, FakeAttachment> byId = new java.util.HashMap<>();
+                    Map<Long, Long> pageOf = new java.util.HashMap<>();
                     for (FakePage p : live) {
                         for (FakeAttachment a : p.attachments) {
-                            if (keyById.containsKey(a.id) && a.id > after) {
-                                rows.add(new String[]{String.valueOf(a.id), String.valueOf(p.id), keyById.get(a.id),
-                                        a.filename, String.valueOf(a.size), a.checksum});
-                            }
+                            byId.put(a.id, a);
+                            pageOf.put(a.id, p.id);
                         }
                     }
-                    rows.sort(Comparator.comparingLong(r -> Long.parseLong(r[0])));
-                    List<String[]> window = rows.subList(0, Math.min(limit, rows.size()));
+                    List<Object[]> rows = new ArrayList<>(); // {attId, originId, key}
+                    attachmentOrigins.forEach((key, attId) -> {
+                        if (byId.containsKey(attId)) {
+                            rows.add(new Object[]{attId, originIdOf(key), key});
+                        }
+                    });
+                    rows.removeIf(r -> (long) r[0] < after || ((long) r[0] == after && (long) r[1] <= afterOrigin));
+                    rows.sort(Comparator.<Object[]>comparingLong(r -> (long) r[0]).thenComparingLong(r -> (long) r[1]));
+                    List<Object[]> window = rows.subList(0, Math.min(limit, rows.size()));
                     List<String> out = new ArrayList<>();
-                    for (String[] r : window) {
-                        out.add("{\"attachmentId\":" + r[0] + ",\"pageId\":" + r[1] + ",\"importKey\":" + quote(r[2])
-                                + ",\"filename\":" + quote(r[3]) + ",\"sizeBytes\":" + r[4] + ",\"sha256\":" + quote(r[5]) + "}");
+                    for (Object[] r : window) {
+                        FakeAttachment a = byId.get((long) r[0]);
+                        out.add("{\"attachmentId\":" + r[0] + ",\"pageId\":" + pageOf.get((long) r[0]) + ",\"importKey\":"
+                                + quote((String) r[2]) + ",\"filename\":" + quote(a.filename) + ",\"sizeBytes\":" + a.size
+                                + ",\"sha256\":" + quote(a.checksum) + "}");
                     }
-                    String next = window.size() == limit ? window.get(window.size() - 1)[0] : "null";
-                    respond(exchange, 200, "{\"attachments\":[" + String.join(",", out) + "],\"nextAfter\":" + next + "}");
+                    boolean more = window.size() == limit && rows.size() > limit;
+                    String next = more ? String.valueOf(window.get(window.size() - 1)[0]) : "null";
+                    String nextOrigin = more ? String.valueOf(window.get(window.size() - 1)[1]) : "null";
+                    respond(exchange, 200, "{\"attachments\":[" + String.join(",", out) + "],\"nextAfter\":" + next
+                            + ",\"nextAfterOrigin\":" + nextOrigin + "}");
                     return true;
                 }
                 default -> {

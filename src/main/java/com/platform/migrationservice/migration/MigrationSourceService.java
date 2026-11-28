@@ -91,10 +91,12 @@ public class MigrationSourceService {
                             .formatted(human(storage.usableBytes()), human(expected))));
                 }
                 if (req.historyVersions() != null && storage.revisionKeepCount() != null
-                        && req.historyVersions() > storage.revisionKeepCount()) {
+                        && req.historyVersions() > storage.revisionKeepCount() - 1) {
+                    // 현재본 리비전도 보관 개수에 든다 — 지난 버전은 keep-count − 1까지(E-2.5).
                     checks.add(new Check("HISTORY_OVER_KEEP_COUNT", Level.BLOCK,
-                            "옮길 지난 버전 수(%d)가 위키 리비전 보관 개수(%d)보다 많습니다 — 옮기자마자 정리됩니다"
-                                    .formatted(req.historyVersions(), storage.revisionKeepCount())));
+                            "옮길 지난 버전 수(%d)가 위키에 남길 수 있는 지난 버전 수(%d = 보관 %d − 현재본 1)보다 많습니다"
+                                    .formatted(req.historyVersions(), storage.revisionKeepCount() - 1,
+                                            storage.revisionKeepCount())));
                 }
             }
             WikiUploadClient.Info upload = uploads.info(userId);

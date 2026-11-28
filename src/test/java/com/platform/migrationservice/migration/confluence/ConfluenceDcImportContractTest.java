@@ -130,6 +130,21 @@ class ConfluenceDcImportContractTest extends WikiImportTestSupport {
     }
 
     @Test
+    void 이력은_위키_보관_개수_빼기_1까지만_옮기고_가장_오래된_판부터_뺀다() {
+        wiki.revisionKeepCount = 3; // 현재본 1 + 이력 2
+
+        run();
+
+        FakeWikiImportServer.FakePage page = wiki.pageTitled("서비스 운영 가이드");
+        assertThat(page.historySlots).isEqualTo(2);
+        assertThat(page.revisions).anyMatch(r -> r.content != null && r.content.contains("v2"))
+                .anyMatch(r -> r.content != null && r.content.contains("v3"))
+                .noneMatch(r -> r.content != null && r.content.contains("v1"));
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM migration_issue WHERE code = ?", Long.class,
+                com.platform.migrationservice.migration.confluence.ImportedPageWriter.HISTORY_TRIMMED)).isEqualTo(1);
+    }
+
+    @Test
     void 새로_만들기_스페이스_매핑은_시작할_때_위키에_만든다() {
         MigrationJob job = job();
         spaceMappings.save(MigrationSpaceMapping.of(job.getId(), "OPS", null, "ops", "운영"));
@@ -140,6 +155,36 @@ class ConfluenceDcImportContractTest extends WikiImportTestSupport {
         Long created = spaceMappings.findByKeyJobIdOrderByKeySourceSpaceKeyAsc(job.getId()).get(0).getTargetSpaceId();
         assertThat(created).isNotNull();
         assertThat(created).isNotEqualTo(spaceId);
+    }
+
+    @Test
+    void 대상_없이_새_스페이스만_만드는_잡도_만들고_끝까지_옮긴다() {
+        permissions.allowAll(ADMIN); // 새로 만들기 매핑은 전역 관리자만
+        var created = migrations.create(ADMIN, new com.platform.migrationservice.migration.dto.MigrationJobCreateRequest(
+                MigrationProvider.CONFLUENCE_DC, "127.0.0.1", null, MigrationJobMode.IMPORT,
+                new com.platform.migrationservice.migration.dto.MigrationSourceRequest(dc.baseUrl(), "ENG", "test-token"),
+                null, null, List.of(new com.platform.migrationservice.migration.dto.MigrationSpaceMappingRequest("ENG", null,
+                        new com.platform.migrationservice.migration.dto.MigrationSpaceMappingRequest.CreateSpace("ops", "운영"))),
+                null));
+        assertThat(created.targetSpaceId()).isNull();
+        discovery.discover(created.id(), NOW);
+        migrations.start(ADMIN, created.id(), NOW);
+        worker.drain(created.id(), 100, () -> NOW);
+
+        MigrationJob job = jobs.findById(created.id()).orElseThrow();
+        assertThat(job.getStatus()).isEqualTo(MigrationJobStatus.COMPLETED);
+        assertThat(job.getTargetSpaceId()).as("시작 때 만든 스페이스가 기본 대상").isNotNull().isNotEqualTo(spaceId);
+        assertThat(wiki.pageTitled("서비스 운영 가이드").spaceId).isEqualTo(job.getTargetSpaceId());
+    }
+
+    @Test
+    void 대상도_매핑도_없으면_잡을_만들_수_없다() {
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> migrations.create(ADMIN,
+                        new com.platform.migrationservice.migration.dto.MigrationJobCreateRequest(
+                                MigrationProvider.CONFLUENCE_DC, "127.0.0.1", null, MigrationJobMode.IMPORT,
+                                new com.platform.migrationservice.migration.dto.MigrationSourceRequest(dc.baseUrl(), "ENG",
+                                        "test-token"))))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private void run() {

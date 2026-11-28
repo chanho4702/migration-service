@@ -53,6 +53,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
         "platform.migration.worker.lease=PT2M",
         // 이 테스트는 NOTION 자리에 프로그래머블 가짜 handler를 끼운다 — 실제 노션 handler는 끈다
         "platform.migration.notion.handlers-enabled=false",
+        // 위키 없이 실행 규칙만 본다 — 마무리의 자동 대조(위키 키셋 조회)는 끈다(대조 자체는 대조 테스트가 본다).
+        "platform.migration.finalize.reconcile=false",
 })
 @ActiveProfiles("test")
 @Import(MigrationWorkerTest.StageHandlers.class)
@@ -64,6 +66,7 @@ class MigrationWorkerTest {
     @Autowired MigrationWorker worker;
     @Autowired JdbcTemplate jdbc;
     @Autowired MigrationWorkerService workerService;
+    @Autowired com.platform.migrationservice.migration.worker.MigrationFinalizer finalizer;
     @Autowired MigrationStageHandlerRegistry registry;
     @Autowired ProgrammableStages stages;
     @Autowired MigrationJobRepository jobs;
@@ -255,6 +258,9 @@ class MigrationWorkerTest {
         MigrationItem dead = items.findById(item.getId()).orElseThrow();
         assertThat(dead.getStatus()).isEqualTo(MigrationItemStatus.DEAD_LETTER);
         assertThat(dead.getLastErrorCode()).isEqualTo(MigrationWorkerService.LEASE_EXPIRED);
+        // 회수가 소진을 판정하면 결말(FAILED)을 정해 마무리 단계를 건다 — terminal 전환은 마무리 끝에(64 #2).
+        assertThat(finalizer.state(job.getId()).intendedStatus()).isEqualTo("FAILED");
+        finalizer.drive(job.getId(), () -> T0.plus(Duration.ofMinutes(20)));
         assertThat(jobs.findById(job.getId()).orElseThrow().getStatus()).isEqualTo(MigrationJobStatus.FAILED);
     }
 
@@ -286,7 +292,11 @@ class MigrationWorkerTest {
     }
 
     private MigrationJob startedJob(MigrationProvider provider, MigrationJobMode mode) {
-        MigrationJob job = jobs.save(MigrationJob.create(provider, "workspace-acme", SPACE_ID, 7L, mode));
+        MigrationJob job = MigrationJob.create(provider, "workspace-acme", SPACE_ID, 7L, mode);
+        // 위키 없이 실행 규칙만 본다 — 마무리의 재색인(위키 호출)이 없게 색인 보류를 끈다.
+        job.applyOptions(new com.platform.migrationservice.migration.model.MigrationJobOptions(10, "LATEST", false,
+                "REPORT", true, null).toJson());
+        job = jobs.save(job);
         job.start(T0.minusSeconds(1));
         return jobs.saveAndFlush(job);
     }

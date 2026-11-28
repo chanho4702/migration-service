@@ -38,6 +38,8 @@ import java.util.concurrent.TimeUnit;
 public class MigrationMaintenance implements SmartLifecycle {
 
     private final MigrationWorkerService service;
+    private final MigrationFinalizer finalizer;
+    private final com.platform.migrationservice.migration.blob.BlobSpoolSweeper spoolSweeper;
     private final LeaseHeartbeat heartbeat;
     private final MigrationDiscoveryRunner discovery;
     private final MigrationProgressSampler progress;
@@ -57,7 +59,11 @@ public class MigrationMaintenance implements SmartLifecycle {
                                 MigrationPayloadStore payloads, MigrationJobRepository jobs,
                                 MigrationWorkerProperties properties, JdbcTemplate jdbc, StagingVolume staging,
                                 MigrationMetrics metrics,
-                                com.platform.migrationservice.migration.verify.MigrationReconciliationService reconciliation) {
+                                com.platform.migrationservice.migration.verify.MigrationReconciliationService reconciliation,
+                                MigrationFinalizer finalizer,
+                                com.platform.migrationservice.migration.blob.BlobSpoolSweeper spoolSweeper) {
+        this.finalizer = finalizer;
+        this.spoolSweeper = spoolSweeper;
         this.service = service;
         this.heartbeat = heartbeat;
         this.discovery = discovery;
@@ -83,7 +89,8 @@ public class MigrationMaintenance implements SmartLifecycle {
         scheduler.scheduleWithFixedDelay(guard("sweep", this::sweep), 5, 5, TimeUnit.SECONDS);
         scheduler.scheduleWithFixedDelay(guard("progress", () -> progress.sampleRunning(Instant.now())),
                 60, 60, TimeUnit.SECONDS);
-        scheduler.scheduleWithFixedDelay(guard("housekeeping", this::housekeeping), 30, 600, TimeUnit.SECONDS);
+        // 기동 직후 한 번(죽은 쓰기의 .part·끝난 잡의 스풀 정리) — 그 뒤 10분마다.
+        scheduler.scheduleWithFixedDelay(guard("housekeeping", this::housekeeping), 5, 600, TimeUnit.SECONDS);
         running = true;
     }
 
@@ -123,6 +130,8 @@ public class MigrationMaintenance implements SmartLifecycle {
         for (MigrationJob job : jobs.findByStatusOrderByCreatedAtAscIdAsc(MigrationJobStatus.RUNNING)) {
             service.finalizeJobIfDrained(job.getId(), now);
         }
+        // 내구성 마감(64 #2) — 준비 시각이 지났고 lease가 없거나 만료된 마무리 단계를 집는다(다른 노드 크래시 회수 포함).
+        finalizer.sweep(now);
         discovery.resumeExpired(now);
         reconciliation.reclaimStale(now);
     }
@@ -148,7 +157,9 @@ public class MigrationMaintenance implements SmartLifecycle {
         Long payloadBytes = jdbc.queryForObject(
                 "SELECT COALESCE(sum(bytes), 0) FROM migration_payload_usage", Long.class);
         long bytes = payloadBytes == null ? 0 : payloadBytes;
-        staging.resetTracked(bytes);
+        // 첨부 스풀도 같은 볼륨이다(64 #6) — 끝난·실패한 첨부와 죽은 쓰기의 잔해를 지우고 남은 스풀을 합산한다.
+        long spoolBytes = spoolSweeper.sweep(now).remainingBytes();
+        staging.resetTracked(bytes + spoolBytes);
         metrics.payloadBytes(bytes);
         metrics.stagingBytes(staging.trackedBytes());
     }

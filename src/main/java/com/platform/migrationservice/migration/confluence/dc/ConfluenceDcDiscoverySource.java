@@ -28,7 +28,10 @@ import java.util.List;
  *   <li>{@code page} — 페이지 목록(ancestors 포함)</li>
  *   <li>{@code blogpost} — 블로그 글(트리 밖)</li>
  *   <li>{@code siblings} — 원본 형제 순서(M2). 원장의 parent_external_id를 키셋으로 훑어 부모마다
- *       {@code child/page}를 한 번 부른다. 실패는 삼킨다(순서 하나 때문에 이관을 세우지 않는다).</li>
+ *       {@code child/page}를 부른다(64 #13): 묶음마다 바로 원장에 적고(형제 전체를 메모리에 모으지 않는다), 부모마다
+ *       커서를 남긴다. 일시 장애는 몇 번 다시 해 보고 그래도 안 되면 발견 실패로 올린다(커서는 그 부모 앞 — 이어서
+ *       돌면 그 부모부터). 부모가 사라졌거나 권한이 없는 영구 실패만 그 부모를 건너뛴다(발견 순서로 대신).
+ *       REST 경로의 부모별 호출은 구조상 남는다 — 대량 이관은 XML 아카이브 경로가 순서를 함께 준다.</li>
  * </ol>
  * 오프셋 페이지네이션은 운영 중인 원본에서 밀림이 생길 수 있다(S-25) — 대량 1차는 아카이브를 권하고,
  * REST 발견 뒤의 누락은 델타(W6)가 메운다.
@@ -114,6 +117,7 @@ public class ConfluenceDcDiscoverySource implements MigrationDiscoverySource {
         if (after == null) {
             applyOrders(context, credentials, ROOT);
             after = "";
+            context.accept(SIBLINGS, after, List.of());
         }
         while (context.keepGoing()) {
             List<String> parents = jdbc.queryForList("""
@@ -126,44 +130,73 @@ public class ConfluenceDcDiscoverySource implements MigrationDiscoverySource {
                 return;
             }
             for (String parent : parents) {
+                if (!context.keepGoing()) {
+                    return;
+                }
                 applyOrders(context, credentials, parent);
                 after = parent;
+                context.accept(SIBLINGS, after, List.of()); // 부모마다 체크포인트(실패해도 그 부모부터 잇는다)
             }
-            context.accept(SIBLINGS, after, List.of());
         }
     }
 
-    /** 한 부모의 자식 순서를 원장에 적는다. 실패는 삼킨다. */
+    static final int TRANSIENT_RETRIES = 3;
+
+    /**
+     * 한 부모의 자식 순서를 원장에 적는다 — 묶음(page)마다 바로 적어 메모리는 묶음 크기로 일정하다. 일시 장애는
+     * {@link #TRANSIENT_RETRIES}번까지 다시 하고, 속도 제한은 발견 루프에 맡긴다(같은 커서에서 잇는다).
+     */
     private void applyOrders(DiscoveryContext context, ConfluenceDcCredentials credentials, String parent) {
-        List<ConfluenceContentSummary> siblings = new ArrayList<>();
-        try {
-            int start = 0;
-            while (true) {
-                ConfluenceContentPage page = ROOT.equals(parent)
+        int start = 0;
+        while (true) {
+            ConfluenceContentPage page;
+            try {
+                page = listWithRetry(credentials, parent, start);
+            } catch (com.platform.migrationservice.migration.worker.MigrationStageException stage) {
+                if (stage.isRetryable()) {
+                    throw stage; // 일시 장애가 계속된다 — 삼키면 순서가 영구히 빠진다(이어서 돌면 이 부모부터)
+                }
+                log.warn("원본 형제 순서를 읽지 못했다(영구) — 발견 순서로 대신한다: parent={} code={}",
+                        ROOT.equals(parent) ? "root" : parent, stage.getCode());
+                return;
+            }
+            List<ConfluenceContentSummary> results = page.results();
+            if (!results.isEmpty()) {
+                writeOrders(context, results, start);
+            }
+            if (!page.hasMore() || results.isEmpty()) {
+                return;
+            }
+            start += results.size();
+        }
+    }
+
+    private ConfluenceContentPage listWithRetry(ConfluenceDcCredentials credentials, String parent, int start) {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return ROOT.equals(parent)
                         ? client.listRootPages(credentials, start)
                         : client.listChildPages(credentials, parent, start);
-                siblings.addAll(page.results());
-                if (!page.hasMore() || page.results().isEmpty()) {
-                    break;
+            } catch (com.platform.migrationservice.migration.worker.MigrationStageException stage) {
+                if (!stage.isRetryable() || stage.isDeferral() || attempt >= TRANSIENT_RETRIES) {
+                    throw stage;
                 }
-                start += page.results().size();
+                try {
+                    Thread.sleep(500L * attempt);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw stage;
+                }
             }
-        } catch (RuntimeException exception) {
-            if (exception instanceof com.platform.migrationservice.migration.worker.MigrationStageException stage
-                    && stage.getKind() == com.platform.migrationservice.migration.worker.MigrationStageException.Kind.THROTTLED) {
-                throw stage;
-            }
-            log.warn("원본 형제 순서를 읽지 못했다 — 발견 순서로 대신한다: parent={}", ROOT.equals(parent) ? "root" : parent);
-            return;
         }
-        if (siblings.isEmpty()) {
-            return;
-        }
+    }
+
+    private void writeOrders(DiscoveryContext context, List<ConfluenceContentSummary> siblings, int offset) {
         String[] keys = new String[siblings.size()];
         Integer[] orders = new Integer[siblings.size()];
         for (int i = 0; i < siblings.size(); i++) {
             keys[i] = MigrationItem.sourceKeyFor(siblings.get(i).id());
-            orders[i] = i;
+            orders[i] = offset + i;
         }
         jdbc.execute((java.sql.Connection con) -> {
             try (var ps = con.prepareStatement("""

@@ -37,6 +37,7 @@ public class MigrationRecoveryService {
     private final MigrationSecretCipher secrets;
     private final MigrationReconciliationService reconciliation;
     private final JdbcTemplate jdbc;
+    private final com.platform.migrationservice.migration.worker.MigrationFinalizer finalizer;
 
     /**
      * 데드레터 항목을 처음부터 다시 돌린다(시도 수 0, 단계는 그대로 — 실패한 단계부터 잇는다). 끝난 잡이면 다시 연다.
@@ -45,6 +46,7 @@ public class MigrationRecoveryService {
     @Transactional
     public MigrationItemsAffected retry(long userId, long jobId, MigrationItemSelection selection) {
         MigrationJob job = jobs.requireJobAccess(userId, jobId);
+        finalizer.requireNotFinalizing(jobId);
         if (job.getStatus() == MigrationJobStatus.PENDING || job.getStatus() == MigrationJobStatus.CANCELLED) {
             throw new ConflictException("이 작업은 재시도할 수 없습니다: " + job.getStatus());
         }
@@ -93,6 +95,7 @@ public class MigrationRecoveryService {
     @Transactional
     public MigrationItemsAffected skip(long userId, long jobId, MigrationItemSelection selection) {
         MigrationJob job = jobs.requireJobAccess(userId, jobId);
+        finalizer.requireNotFinalizing(jobId);
         if (selection.reason() == null || selection.reason().isBlank()) {
             throw new IllegalArgumentException("건너뛰는 사유를 입력하세요");
         }

@@ -24,7 +24,11 @@ public record MigrationJobStatusResponse(
         Staging staging,
         Issues issues,
         Instant startedAt,
-        Instant completedAt) {
+        Instant completedAt,
+        /** 마무리 중이면 null | LINK_FIXUP | RECONCILING | REINDEXING — status는 RUNNING, 화면은 "마무리 중"으로. */
+        String finalizePhase,
+        /** 마무리 중일 때 예정 결말(COMPLETED | COMPLETED_WITH_WARNINGS | FAILED), 아니면 null. */
+        String intendedStatus) {
 
     public record Discovery(String state, String error, Instant startedAt, Instant finishedAt, long discovered) {
     }

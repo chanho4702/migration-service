@@ -128,14 +128,16 @@ public class BlobTransferService {
         Path spool = spoolPath(jobId, blobId);
         if (row.staged()) {
             if (source.repeatable()) {
-                return new Staged(row.declaredSize() == null ? -1 : row.declaredSize(), row.actualSha256(),
-                        row.mediaType(), null);
+                // 지문은 실측 바이트의 것이므로 크기도 실측값(63 P2) — 원본이 알려 준 크기와 다르면 재시도가 틀린
+                // Content-Length·파트 경계로 보내 끝없이 실패한다.
+                Long size = row.stagedSize() != null ? row.stagedSize() : row.declaredSize();
+                return new Staged(size == null ? -1 : size, row.actualSha256(), row.mediaType(), null);
             }
             if (Files.exists(spool)) {
                 return new Staged(sizeOf(spool), row.actualSha256(), row.mediaType(), spool);
             }
         }
-        Staged staged = source.repeatable() ? hashPass(source) : spoolTo(source, spool);
+        Staged staged = source.repeatable() ? hashPass(source) : spoolTo(source, spool, declaredSize);
         ledger.markStaged(jobId, blobId, staged.size(), staged.sha256(), staged.contentType());
         return staged;
     }
@@ -172,12 +174,32 @@ public class BlobTransferService {
         }
     }
 
-    private Staged spoolTo(BlobSource source, Path spool) {
+    /** 크기를 모르는 스풀은 이만큼씩 자리를 늘려 잡는다. */
+    static final long RESERVE_CHUNK = 64L * 1024 * 1024;
+    /** 스테이징이 꽉 찼다 — 시도 수를 쓰지 않고 기다린다. */
+    public static final String STAGING_FULL = "STAGING_FULL";
+    /** 첨부 하나가 스테이징 상한(MIGRATION_STAGING_MAX_BYTES)보다 크다 — 상한을 늘려야 옮길 수 있다. */
+    public static final String EXCEEDS_STAGING = "ATTACHMENT_EXCEEDS_STAGING";
+
+    /**
+     * 반복 읽기가 안 되는 원본을 스테이징에 받는다. 쓰기 <b>전에</b> 자리를 잡는다(64 #6) — 크기를 알면 그만큼,
+     * 모르면 64MiB씩 늘려 가며 매번 상한·디스크 여유를 본다. 자리가 없으면 쓰던 것을 지우고 THROTTLED로 미룬다.
+     */
+    private Staged spoolTo(BlobSource source, Path spool, Long declaredSize) {
+        if (declaredSize != null && declaredSize > staging.maxBytes()) {
+            // 스테이징 상한보다 큰 파일은 기다려도 들어갈 수 없다 — 무한 대기 대신 그 첨부만 실패로.
+            throw MigrationStageException.permanent(EXCEEDS_STAGING);
+        }
+        long reserved = declaredSize != null && declaredSize > 0 ? declaredSize : RESERVE_CHUNK;
+        if (!staging.tryReserve(reserved)) {
+            throw MigrationStageException.throttled(STAGING_FULL, Duration.ofMinutes(1));
+        }
+        Path temp = spool.resolveSibling(spool.getFileName() + ".part");
+        boolean done = false;
         try {
             Files.createDirectories(spool.getParent());
-            Path temp = spool.resolveSibling(spool.getFileName() + ".part");
             MessageDigest digest = sha256();
-            long size;
+            long size = 0;
             String type;
             try (InputStream in = source.open(0); OutputStream out = Files.newOutputStream(temp)) {
                 BufferedInputStream buffered = new BufferedInputStream(in, BUFFER);
@@ -185,17 +207,42 @@ public class BlobTransferService {
                 byte[] head = buffered.readNBytes(32);
                 buffered.reset();
                 type = MigrationMediaTypes.detect(new java.io.ByteArrayInputStream(head));
-                size = copy(new DigestInputStream(buffered, digest), out, maxAttachmentBytes);
-            } catch (MigrationStageException e) {
-                Files.deleteIfExists(temp);
-                throw e;
+                DigestInputStream digesting = new DigestInputStream(buffered, digest);
+                byte[] buffer = new byte[BUFFER];
+                int read;
+                while ((read = digesting.read(buffer)) != -1) {
+                    size += read;
+                    if (size > maxAttachmentBytes) {
+                        throw MigrationStageException.permanent(TOO_LARGE);
+                    }
+                    if (size > staging.maxBytes()) {
+                        throw MigrationStageException.permanent(EXCEEDS_STAGING);
+                    }
+                    while (size > reserved) {
+                        if (!staging.tryReserve(RESERVE_CHUNK)) {
+                            throw MigrationStageException.throttled(STAGING_FULL, Duration.ofMinutes(1));
+                        }
+                        reserved += RESERVE_CHUNK;
+                    }
+                    out.write(buffer, 0, read);
+                }
             }
             Files.move(temp, spool, StandardCopyOption.REPLACE_EXISTING);
             staging.track(size);
+            done = true;
             metrics.bytes("source_in", size);
             return new Staged(size, hex(digest), type, spool);
         } catch (IOException e) {
             throw MigrationStageException.retryable("ATTACHMENT_SPOOL_FAILED");
+        } finally {
+            staging.release(reserved);
+            if (!done) {
+                try {
+                    Files.deleteIfExists(temp);
+                } catch (IOException ignored) {
+                    // 정비 루프의 스풀 청소가 오래된 .part를 지운다
+                }
+            }
         }
     }
 
@@ -299,6 +346,24 @@ public class BlobTransferService {
         }
     }
 
+    /** 파트 "쓰는 중" 409 재전송 상한 — 위키 파트 잠금 기한(15분)을 넘길 만큼. */
+    static final int PART_BUSY_MAX_WAITS = 20;
+    /** presigned 세션은 파트가 위키를 지나지 않으므로 이 간격마다 세션을 조회해 만료를 연장한다(E-2.3). */
+    static volatile Duration presignedPoll = Duration.ofMinutes(10); // 테스트가 줄인다
+
+    static Duration partBusyDelay(int waits) {
+        long seconds = Math.min(60, 1L << Math.min(waits, 6));
+        return Duration.ofSeconds(seconds);
+    }
+
+    private static void sleepQuietly(Duration delay) {
+        try {
+            Thread.sleep(delay.toMillis());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt(); // lease를 잃었다 — 다음 checkInterrupted가 멈춘다
+        }
+    }
+
     /** 세션을 버리고 같은 키로 새로 시작해야 한다(UPLOAD_GONE·전체 무결성 실패). */
     private static final class RestartSession extends RuntimeException {
         RestartSession(String reason) {
@@ -320,12 +385,19 @@ public class BlobTransferService {
                 sent.put(part.partNumber(), new String[]{part.sha256(), part.etag()});
             }
         }
+        long lastPoll = System.nanoTime();
         for (int round = 0; ; round++) {
             for (int n = 1; n <= session.partCount(); n++) {
                 if (received.contains(n)) {
                     continue;
                 }
                 checkInterrupted();
+                if (System.nanoTime() - lastPoll >= presignedPoll.toNanos()
+                        && targets.values().stream().anyMatch(t -> !t.proxy())) {
+                    // presigned 업로드가 길어지면 세션 TTL이 끊기지 않게 조회로 연장한다(위키는 저장소 파트를 보면 연장).
+                    wiki.get(actorId, uploadId);
+                    lastPoll = System.nanoTime();
+                }
                 long offset = (n - 1) * partSize;
                 long length = Math.min(partSize, session.sizeBytes() - offset);
                 String partSha = hashRange(source, offset, length);
@@ -377,13 +449,22 @@ public class BlobTransferService {
                                               Map<Integer, WikiUploadClient.Target> targets) {
         boolean resentOnce = false;
         boolean refreshed = false;
+        int busyWaits = 0;
         while (true) {
+            checkInterrupted();
             try {
                 return wiki.putPart(actorId, target, length, partSha, info.presignOrigin(), opener(source, offset, length));
             } catch (MigrationStageException e) {
                 String code = e.getCode();
                 if (WikiUploadClient.CONFLICT.equals(code)) {
                     WikiUploadClient.Session now = wiki.get(actorId, uploadId);
+                    if ("OPEN".equals(now.status()) && !now.gone() && busyWaits < PART_BUSY_MAX_WAITS) {
+                        // 세션은 살아 있는데 파트 PUT이 409 — 위키가 그 파트를 다른 요청이 쓰는 중이다(파트 잠금,
+                        // E-2.3). UPLOAD_GONE과 다르다: 시도 수를 쓰지 않고 잠시 뒤 같은 파트를 다시 보낸다.
+                        busyWaits++;
+                        sleepQuietly(partBusyDelay(busyWaits));
+                        continue;
+                    }
                     throw new RestartSession(now.gone() ? "UPLOAD_GONE" : "SESSION_" + now.status());
                 }
                 if (WikiUploadClient.INTEGRITY.equals(code) && !resentOnce) {

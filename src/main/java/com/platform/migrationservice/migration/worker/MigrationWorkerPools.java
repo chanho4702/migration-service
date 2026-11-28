@@ -48,6 +48,7 @@ public class MigrationWorkerPools implements SmartLifecycle {
     private final MigrationWorkerProperties properties;
     private final MigrationMetrics metrics;
     private final StagingVolume staging;
+    private final com.platform.migrationservice.migration.ledger.LeaseHeartbeat heartbeat;
 
     private final AtomicBoolean running = new AtomicBoolean();
     private final List<Thread> threads = new ArrayList<>();
@@ -57,7 +58,9 @@ public class MigrationWorkerPools implements SmartLifecycle {
 
     public MigrationWorkerPools(MigrationWorker worker, MigrationWorkerService service, MigrationJobRepository jobs,
                                 MigrationCounters counters, MigrationWorkerProperties properties,
-                                MigrationMetrics metrics, StagingVolume staging) {
+                                MigrationMetrics metrics, StagingVolume staging,
+                                com.platform.migrationservice.migration.ledger.LeaseHeartbeat heartbeat) {
+        this.heartbeat = heartbeat;
         this.worker = worker;
         this.service = service;
         this.jobs = jobs;
@@ -114,13 +117,32 @@ public class MigrationWorkerPools implements SmartLifecycle {
                         continue;
                     }
                     didWork = true;
+                    // 배치 전체를 곧바로 하트비트에 올린다(64 #4) — 뒤쪽 항목이 차례를 기다리는 동안 lease가 끝나
+                    // 다른 노드가 회수하고 이 노드가 늦게 같은 일을 하는 중복을 막는다.
+                    List<com.platform.migrationservice.migration.ledger.LeaseHeartbeat.Lease> queued = new java.util.ArrayList<>();
                     for (MigrationStageWork work : batch) {
-                        inflight.incrementAndGet();
-                        try {
-                            worker.process(work, Instant::now);
-                        } finally {
-                            inflight.decrementAndGet();
+                        queued.add(heartbeat.holdQueued("migration_item", work.jobId(), work.itemId(), work.claimToken()));
+                    }
+                    try {
+                        for (int i = 0; i < batch.size(); i++) {
+                            MigrationStageWork work = batch.get(i);
+                            var wait = queued.get(i);
+                            boolean lost = wait.isLost();
+                            wait.close(); // 처리 중 점유는 worker.process가 다시 잡는다(그때는 스레드를 깨우는 점유)
+                            if (lost) {
+                                log.warn("차례를 기다리던 항목의 점유를 잃었다 — 건너뛴다: job={} item={}",
+                                        work.jobId(), work.itemId());
+                                continue;
+                            }
+                            inflight.incrementAndGet();
+                            try {
+                                worker.process(work, Instant::now);
+                            } finally {
+                                inflight.decrementAndGet();
+                            }
                         }
+                    } finally {
+                        queued.forEach(com.platform.migrationservice.migration.ledger.LeaseHeartbeat.Lease::close);
                     }
                     break; // 한 잡의 배치를 끝냈으면 다음 잡으로(공정성)
                 }

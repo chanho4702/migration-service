@@ -60,6 +60,12 @@ public class FakeConfluenceDcServer {
     }
 
     /** 페이지 목록 요청의 n번째(0부터)에서 500을 한 번 준다 — 발견 중단을 흉내 낸다. */
+    /** 앞으로 이만큼의 child/page 요청을 500으로 실패시킨다(형제 순서 일시 장애). */
+    public final java.util.concurrent.atomic.AtomicInteger childFailures = new java.util.concurrent.atomic.AtomicInteger();
+
+    /** 목록 묶음 요청마다 순번을 받는 훅(테스트가 그 순간 원장을 바꿔 경합을 흉내 낸다). */
+    public volatile java.util.function.IntConsumer onListRequest;
+
     public void failListRequestOnce(int index) {
         this.failListAtRequest = index;
         this.listRequests.set(0);
@@ -111,6 +117,10 @@ public class FakeConfluenceDcServer {
             if (listQuery.containsKey("start") && "page".equals(listQuery.getOrDefault("type", "page"))) {
                 int index = listRequests.getAndIncrement();
                 listStarts.add(Integer.parseInt(listQuery.get("start")));
+                java.util.function.IntConsumer hook = onListRequest;
+                if (hook != null) {
+                    hook.accept(index);
+                }
                 if (index == failListAtRequest) {
                     failListAtRequest = -1;
                     respond(exchange, 500, "{}");
@@ -255,6 +265,10 @@ public class FakeConfluenceDcServer {
 
     private void handleContent(com.sun.net.httpserver.HttpExchange exchange) throws IOException {
         String path = exchange.getRequestURI().getPath();
+        if (path.endsWith("/child/page") && childFailures.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+            respond(exchange, 500, "{}");
+            return;
+        }
         if (path.endsWith("/child/page")) {
             String id = URLDecoder.decode(path.substring("/rest/api/content/".length(),
                     path.length() - "/child/page".length()), StandardCharsets.UTF_8);

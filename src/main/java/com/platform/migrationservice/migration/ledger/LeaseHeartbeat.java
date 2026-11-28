@@ -34,6 +34,18 @@ public class LeaseHeartbeat {
         return lease;
     }
 
+    /**
+     * 배치로 집었지만 아직 차례가 오지 않은 항목의 점유(Codex 64 #4). 앞 항목이 큰 첨부로 몇 분을 쓰는 동안에도 이
+     * 점유가 연장돼 다른 노드가 회수하지 않는다. 잃어도 스레드를 깨우지 않는다(지금 도는 건 다른 항목이다) —
+     * 차례가 왔을 때 {@link Lease#isLost()}를 보고 건너뛴다.
+     */
+    public Lease holdQueued(String table, long jobId, long id, String claimToken) {
+        MigrationLedger.requireLedgerTable(table);
+        Lease lease = new Lease(table, new MigrationLedger.LeaseKey(jobId, id, claimToken), null);
+        held.put(lease.key(), lease);
+        return lease;
+    }
+
     public int heldCount() {
         return held.size();
     }
@@ -96,15 +108,17 @@ public class LeaseHeartbeat {
                 return false;
             }
             lost = true;
-            owner.interrupt();
+            if (owner != null) {
+                owner.interrupt();
+            }
             return true;
         }
 
         @Override
         public synchronized void close() {
             closed = true;
-            held.remove(key);
-            if (lost) {
+            held.remove(key, this);
+            if (lost && owner != null) {
                 // 작업 스레드에 남은 interrupt 표시를 지운다 — 같은 스레드가 다음 항목을 이어 받는다.
                 Thread.interrupted();
             }

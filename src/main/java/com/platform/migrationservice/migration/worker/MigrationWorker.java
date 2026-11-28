@@ -39,6 +39,7 @@ public class MigrationWorker {
     private final MigrationWorkerProperties properties;
     private final LeaseHeartbeat heartbeat;
     private final JobOptionsCache options;
+    private final MigrationFinalizer finalizer;
 
     /** RUNNING job을 훑어 한 tick 분량을 처리한다(동기). 처리한 item 수를 돌려준다. */
     public int runOnce(Supplier<Instant> clock) {
@@ -61,6 +62,8 @@ public class MigrationWorker {
             processed++;
         }
         worker.finalizeJobIfDrained(jobId, clock.get());
+        // 마무리 단계(링크 정리·대조·재색인)도 지금 스레드에서 준비된 만큼 — 운영에서는 정비 루프가 같은 일을 한다.
+        finalizer.drive(jobId, clock);
         return processed;
     }
 
@@ -80,6 +83,8 @@ public class MigrationWorker {
         MDC.put("migrationItem", String.valueOf(work.itemId()));
         // 색인 보류(E-2.0): 이 항목의 위키 쓰기는 색인 이벤트를 내지 않고, 잡 마감에 스페이스 재색인 한 번.
         ImportRequestContext.deferIndexing(!work.dryRun() && options.get(work.jobId()).deferIndexing());
+        // blob 원장 변경을 이 항목의 점유에 묶는다(64 #5) — 점유를 잃으면 늦은 blob 쓰기가 0건으로 멈춘다.
+        com.platform.migrationservice.migration.blob.BlobFence.set(work.jobId(), work.itemId(), work.claimToken());
         try (LeaseHeartbeat.Lease lease = heartbeat.hold("migration_item", work.jobId(), work.itemId(),
                 work.claimToken())) {
             try {
@@ -107,6 +112,7 @@ public class MigrationWorker {
             }
         } finally {
             ImportRequestContext.clear();
+            com.platform.migrationservice.migration.blob.BlobFence.clear();
             MDC.remove("migrationJob");
             MDC.remove("migrationItem");
         }

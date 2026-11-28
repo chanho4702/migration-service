@@ -20,7 +20,8 @@ import java.util.List;
 public record MigrationJobCreateRequest(
         @NotNull MigrationProvider provider,
         @Size(max = 255) String sourceInstanceId,
-        @NotNull Long targetSpaceId,
+        /** 기존 대상 스페이스. 비우면 spaceMappings가 있어야 한다(새 스페이스만 만드는 잡 — createSpace 매핑). */
+        Long targetSpaceId,
         @NotNull MigrationJobMode mode,
         @Valid MigrationSourceRequest source,
         @Valid MigrationLocationRequest location,

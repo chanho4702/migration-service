@@ -178,7 +178,9 @@ class ConfluenceDcDeltaTest extends WikiImportTestSupport {
         jdbc.update("""
                 INSERT INTO migration_reconciliation (job_id, status, started_at, run_token, heartbeat_at)
                 VALUES (?, 'RUNNING', now() - interval '1 hour', 'dead-node', now() - interval '1 hour')
-                """, job.getId());
+                ON CONFLICT (job_id) DO UPDATE SET status = 'RUNNING', started_at = EXCLUDED.started_at,
+                       run_token = EXCLUDED.run_token, heartbeat_at = EXCLUDED.heartbeat_at
+                """, job.getId()); // 잡 마무리가 이미 대조 행을 만들어 두었다(64 #2) — 그 행을 죽은 실행으로 바꾼다
 
         // 도는 중(하트비트 최근)이면 넘겨받지 않는다
         jdbc.update("UPDATE migration_reconciliation SET heartbeat_at = now() WHERE job_id = ?", job.getId());

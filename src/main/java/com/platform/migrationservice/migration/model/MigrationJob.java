@@ -99,11 +99,19 @@ public class MigrationJob {
         MigrationJob job = new MigrationJob();
         job.provider = MigrationSourceKey.require(provider, "provider");
         job.sourceInstanceId = MigrationSourceKey.requireText(sourceInstanceId, "sourceInstanceId", 255);
-        job.targetSpaceId = MigrationSourceKey.require(targetSpaceId, "targetSpaceId");
+        // 새 스페이스만 만드는 잡은 시작 때 만든 스페이스로 채운다(bindTargetSpace) — 생성 시점에는 비어 있을 수 있다.
+        job.targetSpaceId = targetSpaceId;
         job.requestedBy = MigrationSourceKey.require(requestedBy, "requestedBy");
         job.mode = MigrationSourceKey.require(mode, "mode");
         job.status = MigrationJobStatus.PENDING;
         return job;
+    }
+
+    /** 시작 때 "새로 만들기" 매핑으로 만든 스페이스를 기본 대상으로(대상 없이 만든 잡). */
+    public void bindTargetSpace(long spaceId) {
+        if (targetSpaceId == null) {
+            targetSpaceId = spaceId;
+        }
     }
 
     public void applyOptions(String optionsJson) {

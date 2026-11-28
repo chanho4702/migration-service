@@ -79,8 +79,12 @@ public class MigrationLinkFixupWriter {
         if (result.markdown().equals(before)) {
             return false;
         }
+        // 조건부 쓰기(E-2.5, 64 #3): 지금 위키 버전을 싣는다 — 그 사이 사람이 고쳤으면 409로 덮지 않는다. 같은 본문 재전송은
+        // 위키가 버전과 무관하게 no-op이라 크래시 뒤 재개도 리비전을 겹쳐 만들지 않는다.
+        Integer version = wiki.getPage(job.getRequestedBy(), mapping.getTargetPageId())
+                .map(WikiImportApi.ImportedPageView::version).orElse(null);
         wiki.rewriteContent(job.getRequestedBy(), mapping.getTargetPageId(), result.markdown(),
-                CHANGE_NOTE);
+                CHANGE_NOTE, version);
         // 우리 산출물도 함께 눌러 둔다 — 그러지 않으면 다음 잡의 정리 pass가 임시 링크가 남아
         // 있는 옛 본문을 보고 아무것도 안 바뀐 리비전을 한 번 더 쌓는다.
         rememberFixed(mapping, result.markdown());

@@ -30,6 +30,14 @@ public interface WikiImportApi {
     /** 새 리비전을 만들며 본문을 바꾼다(잡 마무리의 링크 정리). */
     void rewriteContent(long actorId, long pageId, String content, String changeNote);
 
+    /**
+     * 조건부 본문 갱신(E-2.5) — 본문이 다르고 현재 버전이 expectedVersion과 다르면 409({@link WikiImportCodes#CONFLICT}).
+     * 같은 본문이면 위키가 버전과 무관하게 no-op(리비전·이벤트 없음)이라 재전송은 멱등이다.
+     */
+    default void rewriteContent(long actorId, long pageId, String content, String changeNote, Integer expectedVersion) {
+        rewriteContent(actorId, pageId, content, changeNote);
+    }
+
     /** 형제 순번만 갱신한다 — 본문이 그대로면 리비전도 이벤트도 만들 이유가 없다. */
     void reorder(long actorId, long pageId, long sortOrder);
 
@@ -248,6 +256,13 @@ public interface WikiImportApi {
     record KeysetPage<T>(List<T> rows, Long nextAfter) {
     }
 
+    /**
+     * imported-attachments 한 쪽(E-2.14) — 커서는 (첨부 id, 원장 id) 쌍이다. 한 첨부에 키가 여럿이면 행도 여럿이라
+     * 첨부 id만으로는 쪽 경계에서 행을 잃는다. 둘 다 null이면 마지막 쪽.
+     */
+    record AttachmentKeyset(List<ImportedAttachmentRow> rows, Long nextAfter, Long nextAfterOrigin) {
+    }
+
     /** outcome: TRASHED · ALREADY_TRASHED · GONE(404 — 이미 없음). */
     record Trashed(long pageId, String outcome, List<Long> trashedIds, List<Long> promotedIds) {
     }
@@ -288,7 +303,7 @@ public interface WikiImportApi {
         throw new UnsupportedOperationException();
     }
 
-    default KeysetPage<ImportedAttachmentRow> importedAttachments(long actorId, long spaceId, long after, int limit) {
+    default AttachmentKeyset importedAttachments(long actorId, long spaceId, long after, long afterOrigin, int limit) {
         throw new UnsupportedOperationException();
     }
 

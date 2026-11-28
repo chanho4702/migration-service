@@ -261,6 +261,7 @@ public class MigrationItemIntake {
                                status = CASE WHEN %1$s THEN 'PENDING' ELSE b.status END,
                                stage = CASE WHEN %1$s THEN 'TRANSFER' ELSE b.stage END,
                                actual_sha256 = CASE WHEN %1$s THEN NULL ELSE b.actual_sha256 END,
+                               staged_size = CASE WHEN %1$s THEN NULL ELSE b.staged_size END,
                                transferred_bytes = CASE WHEN %1$s THEN 0 ELSE b.transferred_bytes END,
                                upload_session_id = CASE WHEN %1$s THEN NULL ELSE b.upload_session_id END,
                                target_outcome = CASE WHEN %1$s THEN NULL ELSE b.target_outcome END,

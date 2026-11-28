@@ -68,22 +68,34 @@ public class MigrationLinkFixupService {
                 break;
             }
             for (MigrationObjectMapping mapping : batch) {
-            after = mapping.getId();
-            if (mapping.getTargetPageId() == null) {
-                continue;
-            }
-            try {
-                if (writer.fixOne(job, mapping, context)) {
-                    touched++;
+                if (mapping.getTargetPageId() == null) {
+                    after = mapping.getId();
+                    continue;
                 }
-            } catch (RuntimeException exception) {
-                failed++;
-                log.warn("링크 정리 실패 — 이 문서만 건너뛴다: job={} page={}",
-                        jobId, mapping.getTargetPageId(), exception);
-                jobIssues.record(jobId, MigrationIssueSeverity.ERROR,
-                        MigrationJobIssueWriter.LINK_FIXUP_FAILED,
-                        "page:" + mapping.getTargetPageId());
-            }
+                try {
+                    if (writer.fixOne(job, mapping, context)) {
+                        touched++;
+                    }
+                } catch (com.platform.migrationservice.migration.worker.MigrationStageException exception) {
+                    if (exception.isRetryable()) {
+                        // 위키 429·일시 장애(64 #3) — 이 문서는 아직 확정되지 않았다. 커서를 그 앞에 두고 멈춘다.
+                        // 다시 돌면 이 문서부터 잇는다(위키는 같은 본문 재요청에 리비전을 만들지 않는다).
+                        saveCursor(jobId, after, false);
+                        throw exception;
+                    }
+                    failed++;
+                    if (com.platform.migrationservice.wiki.WikiImportCodes.CONFLICT.equals(exception.getCode())) {
+                        // 그 사이 사람이 문서를 고쳤다 — 덮지 않고 건너뛴다(관리자가 링크를 손으로 확인).
+                        jobIssues.record(jobId, MigrationIssueSeverity.WARNING, LINK_FIXUP_CONFLICT,
+                                "page:" + mapping.getTargetPageId());
+                    } else {
+                        recordFailure(jobId, mapping, exception);
+                    }
+                } catch (RuntimeException exception) {
+                    failed++;
+                    recordFailure(jobId, mapping, exception);
+                }
+                after = mapping.getId(); // 성공·변경 없음·영구 실패로 확정된 문서 뒤에만 커서를 옮긴다
             }
             saveCursor(jobId, after, false);
         }
@@ -97,6 +109,12 @@ public class MigrationLinkFixupService {
         return new Result(touched, failed);
     }
 
+    private void recordFailure(long jobId, MigrationObjectMapping mapping, RuntimeException exception) {
+        log.warn("링크 정리 실패 — 이 문서만 건너뛴다: job={} page={}", jobId, mapping.getTargetPageId(), exception);
+        jobIssues.record(jobId, MigrationIssueSeverity.ERROR, MigrationJobIssueWriter.LINK_FIXUP_FAILED,
+                "page:" + mapping.getTargetPageId());
+    }
+
     /** 관리자가 다시 돌릴 때 — 커서를 지우고 처음부터. */
     public Result rerun(long jobId) {
         jdbc.update("DELETE FROM migration_discovery_checkpoint WHERE job_id = ? AND cursor_key = ?", jobId, CURSOR);
@@ -104,6 +122,8 @@ public class MigrationLinkFixupService {
     }
 
     static final String CURSOR = "link-fixup";
+    /** 링크 정리 중 문서가 사람 손으로 바뀌어 있었다(위키 409) — 덮지 않았다. */
+    public static final String LINK_FIXUP_CONFLICT = "LINK_FIXUP_CONFLICT";
 
     /** 끝난 정리는 처음부터, 끊긴 정리는 남긴 자리부터. */
     private long cursor(long jobId) {

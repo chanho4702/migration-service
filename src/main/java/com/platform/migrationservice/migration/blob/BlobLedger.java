@@ -27,7 +27,8 @@ public class BlobLedger {
     public record BlobRow(long jobId, long id, long itemId, String sourceKey, String locatorJson, String filename,
                           String mediaType, Long declaredSize, String declaredSha256, long transferredBytes,
                           String actualSha256, String uploadSessionId, Long targetAttachmentId, String status,
-                          String inlineUrl, String downloadUrl, String outcome, int sessionAttempts) {
+                          String inlineUrl, String downloadUrl, String outcome, int sessionAttempts,
+                          Long stagedSize) {
 
         public boolean completed() {
             return "COMPLETED".equals(status) && targetAttachmentId != null;
@@ -44,7 +45,7 @@ public class BlobLedger {
     private static final String COLUMNS = """
             job_id, id, item_id, source_key, source_locator, filename, media_type, declared_size, declared_sha256,
             transferred_bytes, actual_sha256, upload_session_id, target_attachment_id, status, target_inline_url,
-            target_download_url, target_outcome, session_attempts
+            target_download_url, target_outcome, session_attempts, staged_size
             """;
 
     private static final RowMapper<BlobRow> ROW = (rs, n) -> new BlobRow(rs.getLong("job_id"), rs.getLong("id"),
@@ -52,7 +53,8 @@ public class BlobLedger {
             rs.getString("media_type"), rs.getObject("declared_size", Long.class), rs.getString("declared_sha256"),
             rs.getLong("transferred_bytes"), rs.getString("actual_sha256"), rs.getString("upload_session_id"),
             rs.getObject("target_attachment_id", Long.class), rs.getString("status"), rs.getString("target_inline_url"),
-            rs.getString("target_download_url"), rs.getString("target_outcome"), rs.getInt("session_attempts"));
+            rs.getString("target_download_url"), rs.getString("target_outcome"), rs.getInt("session_attempts"),
+            rs.getObject("staged_size", Long.class));
 
     public Optional<BlobRow> find(long jobId, long blobId) {
         return jdbc.query("SELECT " + COLUMNS + " FROM migration_blob WHERE job_id = ? AND id = ?", ROW, jobId, blobId)
@@ -82,21 +84,61 @@ public class BlobLedger {
         return Boolean.TRUE.equals(open);
     }
 
+    /** 부모 항목이 이 토큰으로 아직 RUNNING인가 — blob 변경 문장에 붙인다({@link BlobFence}). */
+    private static final String FENCE = """
+             AND EXISTS (SELECT 1 FROM migration_item i WHERE i.job_id = migration_blob.job_id
+                            AND i.id = migration_blob.item_id AND i.status = 'RUNNING' AND i.claim_token = ?)""";
+
+    /** 펜싱된 갱신. 0건이면 점유를 잃었는지 따로 보고, 잃었으면 멈춘다(그 밖의 조건으로 0건이면 그대로 0). */
+    private int fencedUpdate(String sql, Object... args) {
+        BlobFence.Context fence = BlobFence.current();
+        if (fence == null) {
+            return jdbc.update(sql, args);
+        }
+        int n = jdbc.update(sql.stripTrailing() + " " + FENCE, append(args, fence.claimToken()));
+        if (n == 0) {
+            requireFence();
+        }
+        return n;
+    }
+
+    /** 펜싱 문맥이 있으면 부모 항목 점유를 확인한다(INSERT·DELETE처럼 문장에 붙이기 어려운 쓰기 전에). */
+    void requireFence() {
+        BlobFence.Context fence = BlobFence.current();
+        if (fence == null) {
+            return;
+        }
+        Boolean held = jdbc.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM migration_item WHERE job_id = ? AND id = ? AND status = 'RUNNING'
+                                  AND claim_token = ?)
+                """, Boolean.class, fence.jobId(), fence.itemId(), fence.claimToken());
+        if (!Boolean.TRUE.equals(held)) {
+            throw com.platform.migrationservice.migration.worker.MigrationStageException.retryable(BlobFence.LOST);
+        }
+    }
+
+    private static Object[] append(Object[] args, Object extra) {
+        Object[] out = java.util.Arrays.copyOf(args, args.length + 1);
+        out[args.length] = extra;
+        return out;
+    }
+
     /** 스풀·1차 패스로 원본 바이트의 지문을 알았다. */
     public void markStaged(long jobId, long blobId, long size, String sha256, String mediaType) {
-        jdbc.update("""
-                UPDATE migration_blob SET actual_sha256 = ?, declared_size = COALESCE(declared_size, ?),
+        fencedUpdate("""
+                UPDATE migration_blob SET actual_sha256 = ?, staged_size = ?, declared_size = COALESCE(declared_size, ?),
                        media_type = COALESCE(?, media_type), updated_at = now(), lock_version = lock_version + 1
                  WHERE job_id = ? AND id = ?
-                """, sha256, size, mediaType, jobId, blobId);
+                """, sha256, size, size, mediaType, jobId, blobId);
     }
 
     /** 새 업로드 세션 — 이전 세션의 파트 기록은 버린다. */
     public void bindSession(long jobId, long blobId, String uploadId, boolean fresh) {
+        requireFence();
         if (fresh) {
             jdbc.update("DELETE FROM migration_blob_part WHERE job_id = ? AND blob_id = ?", jobId, blobId);
         }
-        jdbc.update("""
+        fencedUpdate("""
                 UPDATE migration_blob SET upload_session_id = ?, session_attempts = session_attempts + ?,
                        updated_at = now(), lock_version = lock_version + 1
                  WHERE job_id = ? AND id = ?
@@ -105,6 +147,7 @@ public class BlobLedger {
 
     public void recordPart(long jobId, long blobId, int partNumber, long offset, long length, String etag,
                            String sha256, long transferredBytes) {
+        requireFence();
         jdbc.update("""
                 INSERT INTO migration_blob_part (job_id, blob_id, part_number, byte_offset, byte_length, etag, sha256,
                                                  status, uploaded_at)
@@ -113,7 +156,7 @@ public class BlobLedger {
                    SET byte_offset = EXCLUDED.byte_offset, byte_length = EXCLUDED.byte_length, etag = EXCLUDED.etag,
                        sha256 = EXCLUDED.sha256, status = 'UPLOADED', uploaded_at = now()
                 """, jobId, blobId, partNumber, offset, length, etag, sha256);
-        jdbc.update("UPDATE migration_blob SET transferred_bytes = GREATEST(transferred_bytes, ?), updated_at = now() "
+        fencedUpdate("UPDATE migration_blob SET transferred_bytes = GREATEST(transferred_bytes, ?), updated_at = now() "
                 + "WHERE job_id = ? AND id = ?", transferredBytes, jobId, blobId);
     }
 
@@ -128,7 +171,7 @@ public class BlobLedger {
     /** 위키가 확정했다. */
     public void complete(long jobId, long blobId, long attachmentId, String inlineUrl, String downloadUrl,
                          String outcome, long size, String sha256, Instant now) {
-        jdbc.update("""
+        fencedUpdate("""
                 UPDATE migration_blob SET stage = 'DONE', status = 'COMPLETED', target_attachment_id = ?,
                        target_inline_url = ?, target_download_url = ?, target_outcome = ?, transferred_bytes = ?,
                        actual_sha256 = COALESCE(?, actual_sha256), last_error_code = NULL, ready_at = 'epoch',
@@ -140,7 +183,7 @@ public class BlobLedger {
 
     /** 이 첨부는 옮기지 못한다(상한 초과·원본 없음·재전송 상한) — 문서는 계속 간다. */
     public void deadLetter(long jobId, long blobId, String code, Instant now) {
-        jdbc.update("""
+        fencedUpdate("""
                 UPDATE migration_blob SET status = 'DEAD_LETTER', last_error_code = ?, dead_lettered_at = ?,
                        claimed_by = NULL, claim_token = NULL, lease_expires_at = NULL, updated_at = now(),
                        lock_version = lock_version + 1
@@ -155,6 +198,7 @@ public class BlobLedger {
      * @return 늘어난 뒤의 횟수(행이 없거나 이미 끝났으면 0)
      */
     public int countUnexpected(long jobId, long blobId, String code) {
+        requireFence();
         java.util.List<Integer> rows = jdbc.queryForList("""
                 UPDATE migration_blob SET retry_count = retry_count + 1, last_error_code = ?, updated_at = now(),
                        lock_version = lock_version + 1
@@ -165,7 +209,7 @@ public class BlobLedger {
     }
 
     public void noteError(long jobId, long blobId, String code) {
-        jdbc.update("UPDATE migration_blob SET last_error_code = ?, updated_at = now() WHERE job_id = ? AND id = ?",
+        fencedUpdate("UPDATE migration_blob SET last_error_code = ?, updated_at = now() WHERE job_id = ? AND id = ?",
                 code, jobId, blobId);
     }
 

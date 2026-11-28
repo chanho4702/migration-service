@@ -73,6 +73,8 @@ class ConfluenceDcPipelineTest extends WikiImportTestSupport {
     @Autowired MigrationObjectMappingRepository mappings;
     @Autowired FakePermissionClient permissions;
     @Autowired FakeMigrationPrincipalResolver principals;
+    @Autowired com.platform.migrationservice.migration.MigrationJobStatusService statusService;
+    @Autowired com.platform.migrationservice.migration.MigrationRecoveryService recovery;
 
     private FakeConfluenceDcServer dc;
     private Long spaceId;
@@ -380,26 +382,23 @@ class ConfluenceDcPipelineTest extends WikiImportTestSupport {
     }
 
     /**
-     * 링크 정리가 실패하면 잡에 남는다 — 로그로만 두면 보고서는 "완료"인데 문서 사이 링크는
-     * 원본 사이트로 튕긴다. 그리고 고친 뒤 정리만 따로 다시 돌릴 수 있다.
+     * 링크 정리가 영구 실패(위키 거부)하면 잡에 남고 결말이 경고와 함께 완료가 된다 — 로그로만 두면 보고서는
+     * "완료"인데 문서 사이 링크는 원본 사이트로 튕긴다. 고친 뒤 정리만 따로 다시 돌릴 수 있다.
      */
     @Test
-    void 링크_정리_실패는_잡에_남고_따로_다시_돌릴_수_있다() {
+    void 링크_정리_영구_실패는_잡에_남고_경고_완료이며_따로_다시_돌릴_수_있다() {
         seedLinkedPages();
         MigrationJob job = importJob();
         discovery.discover(job.getId(), NOW);
         migrations.start(ADMIN, job.getId(), NOW);
-        // 정리 pass가 본문을 다시 쓰려는 순간 위키가 죽는다.
-        wiki.failNextWith(503, "/content");
+        // 정리 pass가 본문을 다시 쓰려는 순간 위키가 거부한다(4xx — 다시 해도 같다).
+        wiki.failNextWith(400, "/content");
         worker.drain(job.getId(), 100, () -> NOW);
 
-        // 옮기기 자체는 끝났다 — 정리 실패가 잡의 결말을 바꾸지는 않는다.
         assertThat(jobs.findById(job.getId()).orElseThrow().getStatus())
-                .isEqualTo(MigrationJobStatus.COMPLETED);
+                .isEqualTo(MigrationJobStatus.COMPLETED_WITH_WARNINGS);
         FakeWikiImportServer.FakePage root = wiki.pageTitled("서비스 운영 가이드");
         assertThat(root.content).contains("dc-page:");
-
-        // 실패가 보고서에 남는다(항목 표가 아니라 잡 단위로).
         assertThat(migrations.detail(ADMIN, job.getId()).jobIssues())
                 .extracting(issue -> issue.code())
                 .contains("LINK_FIXUP_FAILED");
@@ -410,6 +409,41 @@ class ConfluenceDcPipelineTest extends WikiImportTestSupport {
 
         // 다시 눌러도 안전하다 — 고칠 것이 없으면 손대지 않는다.
         assertThat(migrations.rerunLinkFixup(ADMIN, job.getId()).touched()).isZero();
+    }
+
+    /**
+     * 링크 정리 중 위키 일시 장애(5xx·429)는 삼키지 않는다(Codex 64 #3) — 마무리 단계를 미루고 커서를 그 문서 앞에
+     * 둔다. 잡은 그동안 RUNNING("마무리 중")이고, 준비 시각이 지나면 그 자리부터 이어 끝낸다.
+     */
+    @Test
+    void 링크_정리_일시_장애는_단계를_미루고_다시_이어_완료한다() {
+        seedLinkedPages();
+        MigrationJob job = importJob();
+        discovery.discover(job.getId(), NOW);
+        migrations.start(ADMIN, job.getId(), NOW);
+        wiki.failNextWith(503, "/content");
+        worker.drain(job.getId(), 100, () -> NOW);
+
+        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus()).isEqualTo(MigrationJobStatus.RUNNING);
+        assertThat(statusService.status(ADMIN, job.getId()).finalizePhase()).isEqualTo("LINK_FIXUP");
+        assertThat(statusService.status(ADMIN, job.getId()).intendedStatus()).isEqualTo("COMPLETED");
+        // 마무리 중에는 재시도 같은 원장 조작을 막는다.
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> recovery.retry(ADMIN, job.getId(),
+                        new com.platform.migrationservice.migration.dto.MigrationItemSelection(List.of(1L), null, null)))
+                .hasMessageContaining("마무리하는 중");
+        // 자격증명은 마지막에만 파기한다.
+        assertThat(sources.findById(job.getId()).orElseThrow().getAuthToken()).isNotNull();
+
+        worker.drain(job.getId(), 100, () -> NOW.plusSeconds(3600));
+
+        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus()).isEqualTo(MigrationJobStatus.COMPLETED);
+        assertThat(wiki.pageTitled("서비스 운영 가이드").content).doesNotContain("dc-page:");
+        assertThat(migrations.detail(ADMIN, job.getId()).jobIssues()).extracting(issue -> issue.code())
+                .doesNotContain("LINK_FIXUP_FAILED");
+        // 대조도 마무리에서 자동으로 돌았다.
+        assertThat(jdbc.queryForObject("SELECT status FROM migration_reconciliation WHERE job_id = ?", String.class,
+                job.getId())).isEqualTo("READY");
+        assertThat(statusService.status(ADMIN, job.getId()).finalizePhase()).isNull();
     }
 
     // -- M2 4.3 페이지 제한 -------------------------------------------

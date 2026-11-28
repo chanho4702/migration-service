@@ -68,6 +68,7 @@ public class MigrationBlobRetryService {
     private final MigrationSourceRepository sources;
     private final JdbcTemplate jdbc;
     private final TransactionTemplate tx;
+    private final com.platform.migrationservice.migration.worker.MigrationFinalizer finalizer;
     private final int batchSize;
     private final long asyncThreshold;
     private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
@@ -79,6 +80,7 @@ public class MigrationBlobRetryService {
     public MigrationBlobRetryService(MigrationJobService jobService, MigrationJobRepository jobs,
                                      MigrationSourceRepository sources, JdbcTemplate jdbc,
                                      PlatformTransactionManager transactionManager,
+                                     com.platform.migrationservice.migration.worker.MigrationFinalizer finalizer,
                                      @Value("${platform.migration.blob-retry.batch-size:1000}") int batchSize,
                                      @Value("${platform.migration.blob-retry.async-threshold:10000}") long asyncThreshold) {
         this.jobService = jobService;
@@ -86,12 +88,14 @@ public class MigrationBlobRetryService {
         this.sources = sources;
         this.jdbc = jdbc;
         this.tx = new TransactionTemplate(transactionManager);
+        this.finalizer = finalizer;
         this.batchSize = Math.max(1, batchSize);
         this.asyncThreshold = Math.max(1, asyncThreshold);
     }
 
     public MigrationBlobRetryResponse retry(long userId, long jobId, MigrationBlobRetryRequest request) {
         MigrationJob job = jobService.requireJobAccess(userId, jobId);
+        finalizer.requireNotFinalizing(jobId);
         boolean all = Boolean.TRUE.equals(request.all());
         boolean byIds = request.ids() != null && !request.ids().isEmpty();
         boolean byCode = request.errorCode() != null && !request.errorCode().isBlank();

@@ -187,6 +187,50 @@ class BlobTransferServiceTest extends WikiImportTestSupport {
                         e -> assertThat(e.getCode()).isEqualTo(BlobTransferService.TOO_LARGE));
     }
 
+    @Test
+    void 원본이_알려_준_크기와_실제가_달라도_재시도는_실측_크기로_보낸다() {
+        long actual = 3L * 1024 * 1024 + 5;
+        long blobId = register("m.bin", actual + 1000); // 원본 목록은 틀린 크기를 알려 준다
+        BlobSource source = source(17, actual);
+        BlobTransferService.Staged first = transfer.stage(job.getId(), blobId, source, actual + 1000);
+        assertThat(first.size()).isEqualTo(actual);
+
+        // 재시도(새 스테이징 호출) — 지문은 원장에서, 크기도 실측값이어야 한다(63 P2).
+        BlobTransferService.Staged retried = transfer.stage(job.getId(), blobId, source, actual + 1000);
+        assertThat(retried.size()).isEqualTo(actual);
+        BlobTransferService.Uploaded uploaded = transfer.upload(job.getId(), blobId, ACTOR, pageId, "key:m.bin",
+                "m.bin", retried, source, false);
+        assertThat(uploaded.size()).isEqualTo(actual);
+    }
+
+    @Test
+    void 파트를_다른_요청이_쓰는_중이면_세션을_버리지_않고_잠시_뒤_같은_파트를_다시_보낸다() {
+        long size = 12L * 1024 * 1024 + 9;
+        wiki.busyAtPart = 2;
+        wiki.busyTimes.set(1);
+
+        BlobTransferService.Uploaded uploaded = send("busy.bin", 31, size);
+
+        assertThat(uploaded.sha256()).isEqualTo(SyntheticBytes.sha256(31, size));
+        // UPLOAD_GONE과 달리 새 세션을 열지 않았다.
+        assertThat(wiki.sessionsCreated()).isEqualTo(1);
+        assertThat(wiki.sessions().get(0).status).isEqualTo("COMPLETED");
+    }
+
+    @Test
+    void presigned_업로드가_길어지면_세션을_주기적으로_조회해_만료를_연장한다() {
+        wiki.uploadMode = "presigned";
+        java.time.Duration saved = BlobTransferService.presignedPoll;
+        BlobTransferService.presignedPoll = java.time.Duration.ZERO;
+        try {
+            send("poll.bin", 32, 12L * 1024 * 1024 + 1);
+        } finally {
+            BlobTransferService.presignedPoll = saved;
+        }
+        assertThat(wiki.sessions().get(0).mode).isEqualTo("presigned");
+        assertThat(wiki.sessionGets.get()).isPositive();
+    }
+
     private BlobTransferService.Uploaded send(String filename, long seed, long size) {
         long blobId = blobs.findByKey(job.getId(), "blob:" + filename).map(BlobLedger.BlobRow::id)
                 .orElseGet(() -> register(filename, size));
