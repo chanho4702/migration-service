@@ -13,6 +13,7 @@ import com.platform.migrationservice.migration.worker.MigrationStageException;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 
@@ -51,53 +52,73 @@ public class ConfluenceArchiveBlobSourceOpener implements BlobSourceOpener {
         }
         long jobId = context.jobId();
         return new BlobSource() {
-            private ArchiveAttachmentLocator.Located located;
-            private ConfluenceArchiveReader reader;
+            private volatile ArchiveAttachmentLocator.Located located;
 
-            private synchronized ArchiveAttachmentLocator.Located locate() {
-                if (located == null) {
-                    MigrationSource source = context.source() != null ? context.source()
-                            : sources.findById(jobId).orElseThrow(
-                                    () -> MigrationStageException.permanent(ConfluenceArchiveIssues.LOCATION_INVALID));
-                    reader = sessions.reader(jobId, source);
-                    try {
-                        located = reader.locate(ref);
-                    } catch (ArchiveException e) {
-                        throw e.toStageException();
-                    }
-                }
-                return located;
+            private MigrationSource source() {
+                return context.source() != null ? context.source()
+                        : sources.findById(jobId).orElseThrow(
+                                () -> MigrationStageException.permanent(ConfluenceArchiveIssues.LOCATION_INVALID));
             }
 
-            @Override
-            public InputStream open(long offset) throws IOException {
-                ArchiveAttachmentLocator.Located l = locate();
-                InputStream in;
+            private ArchiveAttachmentLocator.Located locate(ConfluenceArchiveReader reader) {
                 try {
-                    in = reader.openAttachment(l);
+                    ArchiveAttachmentLocator.Located l = reader.locate(ref);
+                    located = l;
+                    return l;
                 } catch (ArchiveException e) {
                     throw e.toStageException();
                 }
-                if (offset > 0) {
-                    try {
+            }
+
+            /**
+             * 스트림마다 세션을 빌려 스트림을 닫을 때 반납한다 — 전송 중에 다른 잡이 세션을 정리해도 이 채널은 닫히지 않는다
+             * (리뷰 72 #8).
+             */
+            @Override
+            public InputStream open(long offset) throws IOException {
+                ConfluenceArchiveSessions.Lease lease = sessions.lease(jobId, source());
+                InputStream in;
+                try {
+                    ArchiveAttachmentLocator.Located l = locate(lease.reader());
+                    in = lease.reader().openAttachment(l);
+                    if (offset > 0) {
                         in.skipNBytes(offset);
-                    } catch (IOException e) {
-                        in.close();
-                        throw e;
                     }
+                } catch (IOException | RuntimeException e) {
+                    lease.close();
+                    if (e instanceof ArchiveException ae) {
+                        throw ae.toStageException();
+                    }
+                    throw e;
                 }
-                return in;
+                InputStream entry = in;
+                return new FilterInputStream(entry) {
+                    @Override
+                    public void close() throws IOException {
+                        try {
+                            super.close();
+                        } finally {
+                            lease.close();
+                        }
+                    }
+                };
             }
 
             @Override
             public boolean repeatable() {
-                ArchiveAttachmentLocator.Located l = locate();
+                ArchiveAttachmentLocator.Located l = located;
+                if (l == null) {
+                    try (ConfluenceArchiveSessions.Lease lease = sessions.lease(jobId, source())) {
+                        l = locate(lease.reader());
+                    }
+                }
                 return l.entry().compressedSize() == l.entry().size();
             }
 
             @Override
             public Long size() {
-                return located == null ? (ref.fileSize() >= 0 ? ref.fileSize() : null) : located.entry().size();
+                ArchiveAttachmentLocator.Located l = located;
+                return l == null ? (ref.fileSize() >= 0 ? ref.fileSize() : null) : l.entry().size();
             }
         };
     }

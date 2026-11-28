@@ -71,12 +71,10 @@ public class ConfluenceArchiveExtractHandler implements MigrationStageHandler {
                 .map(MigrationJob::getOptionsJson)
                 .map(MigrationJobOptions::parse)
                 .orElseGet(MigrationJobOptions::defaults);
-        ConfluenceArchiveReader reader = sessions.reader(work.jobId(), source);
-
         ArchivePageBundle bundle;
-        try {
+        try (ConfluenceArchiveSessions.Lease lease = sessions.lease(work.jobId(), source)) {
             // 첨부는 현재본만 — 위키 import에 첨부 이전 버전을 쌓는 계약이 없다(ALL이면 알리기만 한다).
-            bundle = reader.assemble(work.externalObjectId(), Math.max(0, options.historyVersions()), false);
+            bundle = lease.reader().assemble(work.externalObjectId(), Math.max(0, options.historyVersions()), false);
         } catch (ArchiveException e) {
             throw e.toStageException();
         }

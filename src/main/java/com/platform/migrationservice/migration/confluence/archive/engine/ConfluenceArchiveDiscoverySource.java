@@ -57,7 +57,12 @@ public class ConfluenceArchiveDiscoverySource implements MigrationDiscoverySourc
         if (context.isDone(PAGES)) {
             return;
         }
-        ConfluenceArchiveReader reader = sessions.reader(context.jobId(), context.source());
+        try (ConfluenceArchiveSessions.Lease lease = sessions.lease(context.jobId(), context.source())) {
+            discover(context, lease.reader());
+        }
+    }
+
+    private void discover(DiscoveryContext context, ConfluenceArchiveReader reader) {
         String after = context.cursor(PAGES).orElse(null);
         if (after == null) {
             ExportDescriptor d = reader.descriptor();
@@ -87,7 +92,6 @@ public class ConfluenceArchiveDiscoverySource implements MigrationDiscoverySourc
                     batch.add(item(summary));
                 }
                 if (batch.size() >= BATCH) {
-                    sessions.touch(context.jobId());
                     flush(context, batch, last[0]);
                 }
             });

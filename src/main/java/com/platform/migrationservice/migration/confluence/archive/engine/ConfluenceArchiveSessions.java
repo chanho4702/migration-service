@@ -6,6 +6,7 @@ import com.platform.migrationservice.migration.confluence.archive.ArchiveExcepti
 import com.platform.migrationservice.migration.confluence.archive.ArchiveLimits;
 import com.platform.migrationservice.migration.confluence.archive.ConfluenceArchiveReader;
 import com.platform.migrationservice.migration.confluence.archive.source.ArchiveSourceResolver;
+import com.platform.migrationservice.migration.confluence.archive.source.RangeReader;
 import com.platform.migrationservice.migration.confluence.archive.source.S3RangeReaderFactory;
 import com.platform.migrationservice.migration.model.MigrationSource;
 import com.platform.migrationservice.migration.source.MigrationSourcePaths;
@@ -17,28 +18,40 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 
 /**
  * 잡별 열린 컨플루언스 아카이브({@link ConfluenceArchiveReader}) — 노드마다 잡당 하나를 게으르게 연다.
  *
- * 색인은 스테이징 볼륨 `archive/{jobId}/`에 남는다(지문이 같으면 다시 만들지 않는다). 그래서 세션을 닫아도
- * 다시 여는 비용은 zip 중앙 디렉터리 색인 열기 + entities 색인 열기(초 단위)다. 다중 노드는 각자 만들거나
- * 스테이징을 공유 볼륨에 둔다(E-1 X-7 결정).
+ * <h2>빌려 쓴다({@link Lease})</h2>
+ * 발견 순회·EXTRACT 조립·첨부 스트림은 모두 {@link #lease}로 빌리고 다 쓰면 닫는다. 빌린 동안 그 리더는 닫히지 않는다 —
+ * 유휴·상한 정리와 {@link #invalidate}는 <b>빌린 사람이 0인</b> 세션만 바로 닫고, 빌린 사람이 있으면 마지막 반납 때 닫는다
+ * (리뷰 72 #8: 전송 중인 첨부 스트림의 채널을 다른 잡이 닫던 결함, {@code NotionExportSessions}와 같은 규칙).
  *
- * 유휴 세션은 닫는다(기본 30분, 마지막 사용 기준 — 발견은 배치마다 {@link #touch}한다). 동시에 여는 잡 수 상한
- * (기본 4)을 넘으면 <b>1분 넘게 안 쓴</b> 세션만 닫는다 — 쓰는 중인 세션을 닫으면 그 잡의 발견·첨부 스트림이 닫힌
- * 채널을 만나 서로 쫓아내기를 반복한다(리뷰 63 P1, 노션 세션과 같은 지적). 바쁜 세션뿐이면 상한을 잠시 넘긴다.
+ * <h2>원본 지문</h2>
+ * 마운트 zip은 크기 + 수정 시각 + 앞 64KB sha256, 풀린 디렉터리는 entities.xml의 같은 값, S3는 ETag(+크기).
+ * 색인 작업 디렉터리는 지문마다 따로다(스테이징 {@code archive/{jobId}/{지문16}}) — 같은 경로에 다른 백업을 갈아 끼우면
+ * 새 디렉터리에 새 색인을 만든다. 델타 시작 때 {@link #invalidate}를 불러야 열린 옛 세션을 버리고 지문을 다시 잰다(리뷰 72 #5).
  */
 @Component
 @Slf4j
 public class ConfluenceArchiveSessions {
+
+    private static final int HEAD_BYTES = 64 * 1024;
 
     private final MigrationSourcePaths paths;
     private final StagingVolume staging;
@@ -47,11 +60,22 @@ public class ConfluenceArchiveSessions {
     private final ZoneId serverZone;
     private final int maxSessions;
     private final Duration idle;
-    private static final Duration BUSY_WINDOW = Duration.ofMinutes(1);
     private final ArchiveLimits limits = ArchiveLimits.defaults();
+    /** 접근 순서 — 정리 때 가장 오래 안 쓴 것부터 본다. */
     private final Map<Long, Entry> sessions = new LinkedHashMap<>(16, 0.75f, true);
 
-    private record Entry(ConfluenceArchiveReader reader, String fingerprint, long[] lastUsed) {
+    /** 세션 하나. refs·retired·lastUsed는 sessions 잠금 아래에서만 바꾼다. */
+    private static final class Entry {
+        final ConfluenceArchiveReader reader;
+        final String fingerprint;
+        int refs;
+        boolean retired;
+        long lastUsed = System.nanoTime();
+
+        Entry(ConfluenceArchiveReader reader, String fingerprint) {
+            this.reader = reader;
+            this.fingerprint = fingerprint;
+        }
     }
 
     public ConfluenceArchiveSessions(MigrationSourcePaths paths, StagingVolume staging, S3RangeReaderFactory s3,
@@ -68,48 +92,116 @@ public class ConfluenceArchiveSessions {
         this.idle = idle;
     }
 
-    /** 잡의 리더. 없으면 연다(첫 오픈은 색인 생성 — 큰 아카이브면 수 분). 실패는 단계 예외로 옮긴다. */
-    public ConfluenceArchiveReader reader(long jobId, MigrationSource source) {
-        String fingerprint = locationOf(source).fingerprint();
-        synchronized (sessions) {
-            evictIdle();
-            Entry existing = sessions.get(jobId);
-            if (existing != null && existing.fingerprint().equals(fingerprint)) {
-                existing.lastUsed()[0] = System.nanoTime();
-                return existing.reader();
+    /** 빌린 리더. 다 쓰면 반드시 닫는다(try-with-resources). 두 번 닫아도 된다. */
+    public final class Lease implements AutoCloseable {
+        private final long jobId;
+        private final Entry entry;
+        private boolean released;
+
+        private Lease(long jobId, Entry entry) {
+            this.jobId = jobId;
+            this.entry = entry;
+        }
+
+        public ConfluenceArchiveReader reader() {
+            return entry.reader;
+        }
+
+        /** 이 세션을 연 때의 원본 지문. */
+        public String fingerprint() {
+            return entry.fingerprint;
+        }
+
+        @Override
+        public void close() {
+            boolean closeNow;
+            synchronized (sessions) {
+                if (released) {
+                    return;
+                }
+                released = true;
+                entry.refs--;
+                entry.lastUsed = System.nanoTime();
+                closeNow = entry.retired && entry.refs == 0;
             }
-            if (existing != null) {
-                closeQuietly(sessions.remove(jobId));
+            if (closeNow) {
+                closeQuietly(entry);
             }
         }
-        ConfluenceArchiveReader opened = open(jobId, source);
-        synchronized (sessions) {
-            Entry raced = sessions.get(jobId);
-            if (raced != null) {
-                opened.close();
-                return raced.reader();
-            }
-            long now = System.nanoTime();
-            var it = sessions.entrySet().iterator();
-            while (sessions.size() >= maxSessions && it.hasNext()) {
-                var e = it.next(); // 접근 순서 — 가장 오래 안 쓴 것부터
-                if (now - e.getValue().lastUsed()[0] > BUSY_WINDOW.toNanos()) {
-                    closeQuietly(e.getValue());
-                    it.remove();
-                }
-            }
-            sessions.put(jobId, new Entry(opened, fingerprint, new long[]{System.nanoTime()}));
-            return opened;
+
+        long jobId() {
+            return jobId;
         }
     }
 
-    /** 이 잡의 세션을 지금 쓰고 있다고 알린다(긴 순회가 유휴로 닫히지 않게). */
-    public void touch(long jobId) {
+    /**
+     * 잡의 리더를 빌린다. 없으면 연다(첫 오픈은 색인 생성 — 큰 아카이브면 수 분). 실패는 단계 예외로 옮긴다.
+     */
+    public Lease lease(long jobId, MigrationSource source) {
+        synchronized (sessions) {
+            evict();
+            Entry existing = sessions.get(jobId);
+            if (existing != null) {
+                existing.refs++;
+                existing.lastUsed = System.nanoTime();
+                return new Lease(jobId, existing);
+            }
+        }
+        Location location = locationOf(source);
+        String fingerprint = fingerprint(location, source);
+        ConfluenceArchiveReader opened = open(jobId, location, fingerprint, source);
+        List<Entry> toClose = new ArrayList<>();
+        Lease lease;
+        synchronized (sessions) {
+            Entry raced = sessions.get(jobId);
+            if (raced != null) {
+                raced.refs++;
+                toClose.add(new Entry(opened, fingerprint));
+                lease = new Lease(jobId, raced);
+            } else {
+                Entry entry = new Entry(opened, fingerprint);
+                entry.refs = 1;
+                sessions.put(jobId, entry);
+                lease = new Lease(jobId, entry);
+                toClose.addAll(trimToCapacity());
+            }
+        }
+        toClose.forEach(ConfluenceArchiveSessions::closeQuietly);
+        return lease;
+    }
+
+    /**
+     * 이 잡의 세션을 버린다(델타 시작·원본 교체). 빌린 사람이 있으면 그들이 반납할 때 닫히고, 다음 {@link #lease}는 지문을 다시
+     * 재서 연다(지문이 바뀌었으면 새 색인). BE4 델타 서비스가 부른다(리뷰 72 #5).
+     */
+    public void invalidate(long jobId) {
+        Entry removed;
+        synchronized (sessions) {
+            removed = sessions.remove(jobId);
+            if (removed == null) {
+                return;
+            }
+            removed.retired = true;
+            if (removed.refs > 0) {
+                return; // 마지막 반납이 닫는다
+            }
+        }
+        closeQuietly(removed);
+    }
+
+    /**
+     * 원본의 지금 지문 — 마운트 zip: 크기·수정 시각·앞 64KB sha256 / 디렉터리: entities.xml의 같은 값 / S3: ETag·크기.
+     * 델타가 "원본이 바뀌었나"를 판정하거나 기록할 때 쓴다. 원본을 읽지 못하면 단계 예외.
+     */
+    public String fingerprint(MigrationSource source) {
+        return fingerprint(locationOf(source), source);
+    }
+
+    /** 지금 열려 있는 세션의 지문(없으면 null) — 테스트·진단용. */
+    public String openFingerprint(long jobId) {
         synchronized (sessions) {
             Entry entry = sessions.get(jobId);
-            if (entry != null) {
-                entry.lastUsed()[0] = System.nanoTime();
-            }
+            return entry == null ? null : entry.fingerprint;
         }
     }
 
@@ -117,23 +209,29 @@ public class ConfluenceArchiveSessions {
         return serverZone;
     }
 
-    public void close(long jobId) {
-        synchronized (sessions) {
-            closeQuietly(sessions.remove(jobId));
-        }
-    }
-
+    /** 모두 닫는다(종료·테스트). 빌린 사람이 있는 세션은 반납 때 닫힌다. */
     @PreDestroy
     public void closeAll() {
+        List<Entry> now = new ArrayList<>();
         synchronized (sessions) {
-            sessions.values().forEach(ConfluenceArchiveSessions::closeQuietly);
+            for (Entry entry : sessions.values()) {
+                entry.retired = true;
+                if (entry.refs == 0) {
+                    now.add(entry);
+                }
+            }
             sessions.clear();
         }
+        now.forEach(ConfluenceArchiveSessions::closeQuietly);
     }
 
-    private ConfluenceArchiveReader open(long jobId, MigrationSource source) {
-        Location location = locationOf(source);
-        Path workDir = staging.ensureDir(Path.of("archive", Long.toString(jobId)));
+    // ── 열기 ──
+
+    private ConfluenceArchiveReader open(long jobId, Location location, String fingerprint, MigrationSource source) {
+        String fp = shortHash(fingerprint);
+        Path jobDir = staging.ensureDir(Path.of("archive", Long.toString(jobId)));
+        removeOtherFingerprints(jobDir, fp);
+        Path workDir = staging.ensureDir(Path.of("archive", Long.toString(jobId), fp));
         ArchiveSourceResolver resolver = new ArchiveSourceResolver(paths.root(), limits,
                 s3.bind(source.getAuthToken()));
         try {
@@ -141,6 +239,28 @@ public class ConfluenceArchiveSessions {
             return ConfluenceArchiveReader.open(resolver, target, workDir, limits, objectMapper, serverZone);
         } catch (ArchiveException e) {
             throw e.toStageException();
+        }
+    }
+
+    /** 지문이 바뀐 옛 색인 디렉터리는 지운다(같은 잡이 동시에 두 원본을 쓰지 않는다 — 세션은 잡당 하나). */
+    private static void removeOtherFingerprints(Path jobDir, String keep) {
+        try (Stream<Path> children = Files.list(jobDir)) {
+            for (Path child : (Iterable<Path>) children::iterator) {
+                if (Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS) && !child.getFileName().toString().equals(keep)) {
+                    deleteTree(child);
+                }
+            }
+        } catch (IOException e) {
+            log.warn("옛 아카이브 색인을 지우지 못했다 — 다음 열기에서 다시 시도한다: dir={}", jobDir.getFileName());
+        }
+    }
+
+    private static void deleteTree(Path root) throws IOException {
+        try (Stream<Path> walk = Files.walk(root)) {
+            List<Path> all = walk.sorted(java.util.Comparator.reverseOrder()).toList();
+            for (Path p : all) {
+                Files.deleteIfExists(p);
+            }
         }
     }
 
@@ -153,10 +273,55 @@ public class ConfluenceArchiveSessions {
         }
     }
 
-    record Location(String kind, String value) {
-        String fingerprint() {
-            return kind + ":" + value;
+    private String fingerprint(Location location, MigrationSource source) {
+        if (location.kind().equals("S3")) {
+            try (RangeReader reader = s3.open(location.value(), source.getAuthToken())) {
+                long size = reader.length();
+                return "s3:" + location.value() + ":" + size + ":" + reader.versionTag();
+            } catch (IOException e) {
+                throw new MigrationStageException(ConfluenceArchiveIssues.LOCATION_INVALID, true, e);
+            }
         }
+        Path path;
+        try {
+            path = paths.resolve(location.value());
+        } catch (IllegalArgumentException e) {
+            throw MigrationStageException.permanent(ConfluenceArchiveIssues.LOCATION_INVALID);
+        }
+        Path target = Files.isDirectory(path) ? path.resolve("entities.xml") : path;
+        if (Files.isDirectory(path) && !Files.isRegularFile(target)) {
+            // 폴더로 한 번 감싼 디렉터리 내보내기 — 지문은 디렉터리 자체의 수정 시각으로 대신한다
+            target = path;
+        }
+        try {
+            BasicFileAttributes attrs = Files.readAttributes(target, BasicFileAttributes.class);
+            String head = attrs.isRegularFile() ? headHash(target) : "-";
+            return "mount:" + location.value() + ":" + attrs.size() + ":" + attrs.lastModifiedTime().toMillis() + ":" + head;
+        } catch (IOException e) {
+            throw new MigrationStageException(ConfluenceArchiveIssues.LOCATION_INVALID, true, e);
+        }
+    }
+
+    private static String headHash(Path file) throws IOException {
+        try (InputStream in = Files.newInputStream(file)) {
+            byte[] head = in.readNBytes(HEAD_BYTES);
+            return HexFormat.of().formatHex(sha256(head));
+        }
+    }
+
+    private static String shortHash(String value) {
+        return HexFormat.of().formatHex(sha256(value.getBytes(java.nio.charset.StandardCharsets.UTF_8))).substring(0, 16);
+    }
+
+    private static byte[] sha256(byte[] bytes) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(bytes);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    record Location(String kind, String value) {
     }
 
     Location locationOf(MigrationSource source) {
@@ -190,15 +355,40 @@ public class ConfluenceArchiveSessions {
         return new Location("S3".equals(kind) ? "S3" : "MOUNT", value);
     }
 
-    private void evictIdle() {
+    // ── 정리 ──
+
+    /** 유휴(빌린 사람 0 + idle 초과) 세션을 닫는다. sessions 잠금 아래에서 부른다. */
+    private void evict() {
         long now = System.nanoTime();
+        List<Entry> closing = new ArrayList<>();
         sessions.entrySet().removeIf(e -> {
-            if (now - e.getValue().lastUsed()[0] > idle.toNanos()) {
-                closeQuietly(e.getValue());
+            Entry entry = e.getValue();
+            if (entry.refs == 0 && now - entry.lastUsed > idle.toNanos()) {
+                entry.retired = true;
+                closing.add(entry);
                 return true;
             }
             return false;
         });
+        closing.forEach(ConfluenceArchiveSessions::closeQuietly);
+    }
+
+    /** 상한을 넘으면 빌린 사람이 없는 세션만 오래된 것부터 닫는다. 바쁜 세션뿐이면 상한을 잠시 넘긴다. */
+    private List<Entry> trimToCapacity() {
+        List<Entry> closing = new ArrayList<>();
+        var it = sessions.entrySet().iterator();
+        while (sessions.size() > maxSessions && it.hasNext()) {
+            Entry entry = it.next().getValue();
+            if (entry.refs == 0) {
+                entry.retired = true;
+                closing.add(entry);
+                it.remove();
+            }
+        }
+        if (sessions.size() > maxSessions) {
+            log.info("아카이브 세션이 모두 사용 중이라 상한({})을 잠시 넘긴다: open={}", maxSessions, sessions.size());
+        }
+        return closing;
     }
 
     private static void closeQuietly(Entry entry) {
@@ -206,9 +396,25 @@ public class ConfluenceArchiveSessions {
             return;
         }
         try {
-            entry.reader().close();
+            entry.reader.close();
         } catch (RuntimeException e) {
             log.warn("아카이브 세션을 닫지 못했다", e);
+        }
+    }
+
+    /** 원장 집계용 — 열린 세션 수. */
+    int openCount() {
+        synchronized (sessions) {
+            return sessions.size();
+        }
+    }
+
+    /** 이 맵 복사본(테스트). */
+    Map<Long, Integer> refsSnapshot() {
+        synchronized (sessions) {
+            Map<Long, Integer> out = new LinkedHashMap<>();
+            sessions.forEach((k, v) -> out.put(k, v.refs));
+            return out;
         }
     }
 }
