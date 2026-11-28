@@ -266,6 +266,41 @@ class ConfluenceDcDeltaTest extends WikiImportTestSupport {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM migration_item WHERE move_pending", Long.class)).isZero();
     }
 
+    @Test
+    void 옮긴_문서는_move의_position으로_원본_형제_순서_자리에_들어간다() {
+        // BE2 E-2.11 — move가 양쪽 형제를 1..n으로 다시 매기므로 뒤이어 /order로 원본 순번을 넣으면 엉뚱한 자리로 간다.
+        // 1000060을 1000000 아래, 원본 순서로 1000010과 1000011 사이에 옮긴다(X=10·Y=11 사이의 W).
+        MigrationJob job = full("REPORT");
+        long w = pageOf("생성 문서 60");
+        dc.movePage("1000060", "1000000");
+        List<String> order = new java.util.ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            if (i == 60) {
+                continue;
+            }
+            order.add(String.valueOf(1000000 + i));
+            if (i == 10) {
+                order.add("1000060");
+            }
+        }
+        dc.reorder(order);
+        deltaRun(job);
+
+        long root = pageOf("생성 문서 0");
+        List<String> tree = wiki.pages().stream()
+                .filter(p -> !p.trashed && java.util.Objects.equals(p.parentId, root))
+                .sorted(java.util.Comparator.comparingLong((FakeWikiImportServer.FakePage p) -> p.sortOrder)
+                        .thenComparingLong(p -> p.id))
+                .map(p -> p.title).toList();
+        int at = tree.indexOf("생성 문서 60");
+        assertThat(tree.subList(at - 1, at + 2)).containsExactly("생성 문서 10", "생성 문서 60", "생성 문서 11");
+        // 옮긴 문서에는 /order를 따로 보내지 않는다 — 자리는 move 한 번으로
+        assertThat(wiki.moves).singleElement().satisfies(move -> {
+            assertThat(move[0]).isEqualTo(w);
+            assertThat(move[2]).isEqualTo(at);
+        });
+    }
+
     private long pageOf(String title) {
         return wiki.pages().stream().filter(p -> p.title.equals(title) && !p.trashed).findFirst().orElseThrow().id;
     }

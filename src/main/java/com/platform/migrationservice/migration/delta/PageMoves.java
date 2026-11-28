@@ -59,10 +59,11 @@ public class PageMoves {
             return;
         }
         try {
-            // 자리는 위키가 맨 뒤로 두고(position=null), 형제 순번은 다른 문서와 같은 길(PUT /order)로 맞춘다 —
-            // 원본 순번(sibling_order)은 형제 목록의 자리 번호가 아니라 정렬 키다.
-            wiki.movePage(work.requestedBy(), pageId, parentId, null, null);
-            pageWriter.resequence(work.requestedBy(), pageId, work.siblingOrder());
+            // 자리는 move의 position 하나로(BE2 E-2.11) — 위키는 이동 때 양쪽 형제를 1..n으로 다시 매기므로, 뒤이어
+            // PUT /order에 원본 순번(정렬 키)을 넣으면 엉뚱한 자리로 간다. position은 새 부모의 트리 형제(블로그 제외)
+            // 목록에서 0부터의 자리 — 원장에서 같은 부모 아래 이미 자리 잡은 형제 중 원본 순서가 앞선 수로 센다.
+            // 위키에만 있는 형제(사람이 만든 문서)는 세지 않는다 — 그들끼리의 상대 순서는 그대로다.
+            wiki.movePage(work.requestedBy(), pageId, parentId, position(work), null);
         } catch (MigrationStageException exception) {
             if (exception.isRetryable() || !(WikiImportCodes.CONFLICT.equals(exception.getCode())
                     || WikiImportCodes.NOT_FOUND.equals(exception.getCode())
@@ -74,6 +75,22 @@ public class PageMoves {
             issues.add(MigrationStageIssue.warning(NOT_APPLIED, "page:" + work.externalObjectId()));
         }
         clear(work);
+    }
+
+    /** 원본 순서가 없으면 null(맨 뒤). */
+    Integer position(MigrationStageWork work) {
+        if (work.siblingOrder() == null) {
+            return null;
+        }
+        Integer before = jdbc.queryForObject("""
+                SELECT count(*) FROM migration_item s, migration_item me
+                 WHERE me.job_id = ? AND me.id = ?
+                   AND s.job_id = me.job_id AND s.id <> me.id
+                   AND s.parent_external_id IS NOT DISTINCT FROM me.parent_external_id
+                   AND s.target_page_id IS NOT NULL AND NOT s.move_pending
+                   AND s.sibling_order IS NOT NULL AND s.sibling_order < ?
+                """, Integer.class, work.jobId(), work.itemId(), work.siblingOrder());
+        return before == null ? 0 : before;
     }
 
     private void clear(MigrationStageWork work) {

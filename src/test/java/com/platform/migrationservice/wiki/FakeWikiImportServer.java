@@ -524,19 +524,47 @@ public class FakeWikiImportServer {
             }
         }
         boolean sameParent = java.util.Objects.equals(page.parentId, parentId);
-        long before = page.sortOrder;
-        if (!sameParent) {
-            page.parentId = parentId;
-            page.sortOrder = position != null ? position + 1 : nextSortOrder(page.spaceId, parentId);
-        } else if (position != null) {
-            page.sortOrder = position + 1;
+        Long oldParent = page.parentId;
+        // 새 부모의 트리 형제(블로그·보관 제외, 옮기는 문서 제외)를 정렬 순으로, 그 사이 position 자리에 넣고 1..n으로 다시 매긴다
+        List<FakePage> siblings = treeSiblings(page.spaceId, parentId, pageId);
+        int current = -1;
+        if (sameParent) {
+            List<FakePage> withMe = treeSiblings(page.spaceId, parentId, -1);
+            current = withMe.indexOf(page);
         }
-        boolean unchanged = sameParent && page.sortOrder == before;
+        int target = position == null ? (sameParent ? current : siblings.size())
+                : (int) Math.min(position, siblings.size());
+        boolean unchanged = sameParent && target == current;
+        siblings.add(Math.max(0, target), page);
+        page.parentId = parentId;
+        for (int index = 0; index < siblings.size(); index++) {
+            siblings.get(index).sortOrder = index + 1;
+        }
+        if (!sameParent) {
+            List<FakePage> left = treeSiblings(page.spaceId, oldParent, pageId);
+            for (int index = 0; index < left.size(); index++) {
+                left.get(index).sortOrder = index + 1;
+            }
+        }
+        position = (long) siblings.indexOf(page);
         moves.add(new long[]{pageId, parentId == null ? -1 : parentId, position == null ? -1 : position});
         respond(exchange, 200, "{\"pageId\":" + pageId + ",\"parentId\":" + (parentId == null ? "null" : parentId)
-                + ",\"position\":" + (position == null ? 0 : position) + ",\"sortOrder\":" + page.sortOrder
+                + ",\"position\":" + position + ",\"sortOrder\":" + page.sortOrder
                 + ",\"version\":" + page.version + ",\"outcome\":\"" + (unchanged ? "UNCHANGED" : "MOVED")
                 + "\"}");
+    }
+
+    /** 한 부모 아래 트리 형제(블로그·보관 제외), 정렬 순. {@code exclude}는 뺀다. */
+    private List<FakePage> treeSiblings(long spaceId, Long parentId, long exclude) {
+        List<FakePage> result = new ArrayList<>();
+        for (FakePage candidate : pages.values()) {
+            if (candidate.spaceId == spaceId && candidate.id != exclude && !candidate.trashed
+                    && !"BLOG".equals(candidate.type) && java.util.Objects.equals(candidate.parentId, parentId)) {
+                result.add(candidate);
+            }
+        }
+        result.sort(java.util.Comparator.comparingLong((FakePage p) -> p.sortOrder).thenComparingLong(p -> p.id));
+        return result;
     }
 
     private void uploadAttachment(HttpExchange exchange, long pageId) throws IOException {
