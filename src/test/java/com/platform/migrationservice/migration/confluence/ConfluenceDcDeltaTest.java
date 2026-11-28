@@ -231,7 +231,8 @@ class ConfluenceDcDeltaTest extends WikiImportTestSupport {
         dc.movePage("1000062", "1000500");
         // 옮길 대상 부모를 사람이 위키에서 휴지통에 넣었다 — 이동은 경고로만
         dc.movePage("1000063", "1000030");
-        wiki.page(pageOf("생성 문서 30")).trashed = true;
+        long pageOf30 = pageOf("생성 문서 30");
+        wiki.page(pageOf30).trashed = true;
         deltaRun(job);
 
         assertThat(wiki.page(moved).parentId).isEqualTo(pageOf("생성 문서 20"));
@@ -246,8 +247,21 @@ class ConfluenceDcDeltaTest extends WikiImportTestSupport {
         assertThat(jdbc.queryForList("SELECT source_path FROM migration_issue WHERE job_id = ? AND code = ?",
                 String.class, job.getId(), com.platform.migrationservice.migration.delta.PageMoves.NOT_APPLIED))
                 .containsExactly("page:1000063");
+        // 못 옮긴 문서는 데드레터가 아니다(본문은 옮겨졌다) — 표시가 남아 결말이 경고와 함께 완료가 되고(78 #2 a·b)
+        assertThat(jdbc.queryForList("SELECT external_object_id || ':' || status FROM migration_item "
+                + "WHERE job_id = ? AND move_pending", String.class, job.getId())).containsExactly("1000063:COMPLETED");
+        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus())
+                .isEqualTo(MigrationJobStatus.COMPLETED_WITH_WARNINGS);
+
+        // 사람이 부모를 휴지통에서 되살렸다 — 원본은 그대로여도 다음 델타가 남은 이동을 다시 시도해 마무리한다
+        wiki.page(pageOf30).trashed = false;
+        wiki.moves.clear();
+        deltaRun(job);
+        assertThat(wiki.page(blocked).parentId).isEqualTo(pageOf30);
+        assertThat(wiki.moves).extracting(move -> move[0]).containsExactly(blocked);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM migration_item WHERE job_id = ? AND move_pending",
                 Long.class, job.getId())).isZero();
+        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus()).isEqualTo(MigrationJobStatus.COMPLETED);
     }
 
     @Test
@@ -299,6 +313,21 @@ class ConfluenceDcDeltaTest extends WikiImportTestSupport {
             assertThat(move[0]).isEqualTo(w);
             assertThat(move[2]).isEqualTo(at);
         });
+    }
+
+    @Test
+    void 대상이_지워져_새로_만든_문서는_이동_표시를_끈다() {
+        // 77 #4 — 새로 만들면 이미 지금 부모 아래다. 표시가 남으면 형제 자리 계산에서 빠지고 결말도 경고가 된다
+        MigrationJob job = full("REPORT");
+        wiki.page(pageOf("생성 문서 65")).trashed = true;
+        dc.movePage("1000065", "1000020");
+        deltaRun(job);
+
+        long recreated = pageOf("생성 문서 65");
+        assertThat(wiki.page(recreated).parentId).isEqualTo(pageOf("생성 문서 20"));
+        assertThat(wiki.moves).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM migration_item WHERE job_id = ? AND move_pending",
+                Long.class, job.getId())).isZero();
     }
 
     private long pageOf(String title) {

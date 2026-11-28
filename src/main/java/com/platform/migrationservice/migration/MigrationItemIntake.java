@@ -155,21 +155,21 @@ public class MigrationItemIntake {
             // 부모·순서·위치(payload_ref — 바꿔 끼운 내보내기의 새 zip 좌표, #5)는 NULL까지 그대로 덮는다.
             try (var ps = con.prepareStatement("""
                     UPDATE migration_item m
-                       SET stage = CASE WHEN m.source_checksum <> d.c OR m.parent_external_id IS DISTINCT FROM d.p
+                       SET stage = CASE WHEN m.source_checksum <> d.c OR m.move_pending OR m.parent_external_id IS DISTINCT FROM d.p
                                              OR (d.o IS NOT NULL AND m.sibling_order IS DISTINCT FROM d.o) THEN 'EXTRACT' ELSE m.stage END,
-                           lane = CASE WHEN m.source_checksum <> d.c OR m.parent_external_id IS DISTINCT FROM d.p
+                           lane = CASE WHEN m.source_checksum <> d.c OR m.move_pending OR m.parent_external_id IS DISTINCT FROM d.p
                                             OR (d.o IS NOT NULL AND m.sibling_order IS DISTINCT FROM d.o) THEN 'META' ELSE m.lane END,
-                           status = CASE WHEN m.source_checksum <> d.c OR m.parent_external_id IS DISTINCT FROM d.p
+                           status = CASE WHEN m.source_checksum <> d.c OR m.move_pending OR m.parent_external_id IS DISTINCT FROM d.p
                                              OR (d.o IS NOT NULL AND m.sibling_order IS DISTINCT FROM d.o) THEN 'PENDING' ELSE m.status END,
-                           ready_at = CASE WHEN m.source_checksum <> d.c OR m.parent_external_id IS DISTINCT FROM d.p
+                           ready_at = CASE WHEN m.source_checksum <> d.c OR m.move_pending OR m.parent_external_id IS DISTINCT FROM d.p
                                              OR (d.o IS NOT NULL AND m.sibling_order IS DISTINCT FROM d.o) THEN 'epoch' ELSE m.ready_at END,
-                           retry_count = CASE WHEN m.source_checksum <> d.c OR m.parent_external_id IS DISTINCT FROM d.p
+                           retry_count = CASE WHEN m.source_checksum <> d.c OR m.move_pending OR m.parent_external_id IS DISTINCT FROM d.p
                                              OR (d.o IS NOT NULL AND m.sibling_order IS DISTINCT FROM d.o) THEN 0 ELSE m.retry_count END,
-                           dead_lettered_at = CASE WHEN m.source_checksum <> d.c OR m.parent_external_id IS DISTINCT FROM d.p
+                           dead_lettered_at = CASE WHEN m.source_checksum <> d.c OR m.move_pending OR m.parent_external_id IS DISTINCT FROM d.p
                                              OR (d.o IS NOT NULL AND m.sibling_order IS DISTINCT FROM d.o) THEN NULL ELSE m.dead_lettered_at END,
-                           skip_reason = CASE WHEN m.source_checksum <> d.c OR m.parent_external_id IS DISTINCT FROM d.p
+                           skip_reason = CASE WHEN m.source_checksum <> d.c OR m.move_pending OR m.parent_external_id IS DISTINCT FROM d.p
                                              OR (d.o IS NOT NULL AND m.sibling_order IS DISTINCT FROM d.o) THEN NULL ELSE m.skip_reason END,
-                           deferred_since = CASE WHEN m.source_checksum <> d.c OR m.parent_external_id IS DISTINCT FROM d.p
+                           deferred_since = CASE WHEN m.source_checksum <> d.c OR m.move_pending OR m.parent_external_id IS DISTINCT FROM d.p
                                              OR (d.o IS NOT NULL AND m.sibling_order IS DISTINCT FROM d.o) THEN NULL ELSE m.deferred_since END,
                            source_version = d.v, source_checksum = d.c, payload_ref = d.r,
                            move_pending = m.move_pending OR m.parent_external_id IS DISTINCT FROM d.p,
@@ -179,7 +179,7 @@ public class MigrationItemIntake {
                       FROM unnest(?::text[], ?::text[], ?::text[], ?::text[], ?::text[], ?::int[]) AS d(k, v, c, r, p, o)
                      WHERE m.job_id = ? AND m.source_key = d.k
                        AND m.status IN ('COMPLETED', 'SKIPPED', 'DEAD_LETTER')
-                       AND (m.source_checksum <> d.c
+                       AND (m.source_checksum <> d.c OR m.move_pending
                             OR (d.o IS NOT NULL AND m.sibling_order IS DISTINCT FROM d.o)
                             OR m.parent_external_id IS DISTINCT FROM d.p
                             OR m.payload_ref IS DISTINCT FROM d.r)

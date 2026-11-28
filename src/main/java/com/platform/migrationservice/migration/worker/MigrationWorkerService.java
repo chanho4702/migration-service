@@ -263,8 +263,11 @@ public class MigrationWorkerService {
         if (discoveryFailed) {
             jobIssues.record(jobId, MigrationIssueSeverity.ERROR, DISCOVERY_INCOMPLETE, "job:" + jobId);
         }
+        // 원본의 이동을 위키에 반영하지 못한 문서(move_pending이 남음 — 78 #2) — 본문은 옮겼지만 계층이 다르다.
+        boolean movesPending = Boolean.TRUE.equals(jdbc.queryForObject(
+                "SELECT EXISTS (SELECT 1 FROM migration_item WHERE job_id = ? AND move_pending)", Boolean.class, jobId));
         MigrationJobStatus outcome = dead > 0 || discoveryFailed ? MigrationJobStatus.FAILED
-                : skipped > 0 || deadBlobs > 0 ? MigrationJobStatus.COMPLETED_WITH_WARNINGS
+                : skipped > 0 || deadBlobs > 0 || movesPending ? MigrationJobStatus.COMPLETED_WITH_WARNINGS
                 : MigrationJobStatus.COMPLETED;
         // 내구성 마감(64 #2): 여기서 terminal로 바꾸지 않는다. 결말을 정해 두고 링크 정리 → 대조 → 재색인을 원장에서
         // 돌린 뒤(MigrationFinalizer) 마지막 펜싱 트랜잭션에서 status·자격증명 파기를 한다.

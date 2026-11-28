@@ -53,8 +53,8 @@ public class PageMoves {
             return;
         }
         if (!parentFound) {
+            // 옮길 곳이 위키에 없다 — 표시를 남겨 다음 델타·재실행이 다시 시도한다(78 #2). 순번만 맞춘다.
             issues.add(MigrationStageIssue.warning(NOT_APPLIED, "page:" + work.externalObjectId()));
-            clear(work);
             pageWriter.resequence(work.requestedBy(), pageId, work.siblingOrder());
             return;
         }
@@ -63,23 +63,33 @@ public class PageMoves {
             // PUT /order에 원본 순번(정렬 키)을 넣으면 엉뚱한 자리로 간다. position은 새 부모의 트리 형제(블로그 제외)
             // 목록에서 0부터의 자리 — 원장에서 같은 부모 아래 이미 자리 잡은 형제 중 원본 순서가 앞선 수로 센다.
             // 위키에만 있는 형제(사람이 만든 문서)는 세지 않는다 — 그들끼리의 상대 순서는 그대로다.
-            wiki.movePage(work.requestedBy(), pageId, parentId, position(work), null);
+            wiki.movePage(work.requestedBy(), pageId, parentId, position(work, parentId), null);
         } catch (MigrationStageException exception) {
             if (exception.isRetryable() || !(WikiImportCodes.CONFLICT.equals(exception.getCode())
                     || WikiImportCodes.NOT_FOUND.equals(exception.getCode())
                     || WikiImportCodes.REJECTED.equals(exception.getCode()))) {
                 throw exception;
             }
+            // 본문은 제대로 옮겨졌고 계층만 다르다 — 문서를 데드레터로 보내지 않는다(78 #2 결정). 대신 표시를 남겨 다음
+            // 델타·재실행이 다시 시도하고, 남은 표시가 잡 결말을 COMPLETED_WITH_WARNINGS로 만든다(MigrationWorkerService).
             log.warn("문서 이동을 반영하지 못했다: job={} item={} code={}", work.jobId(), work.itemId(),
                     exception.getCode());
             issues.add(MigrationStageIssue.warning(NOT_APPLIED, "page:" + work.externalObjectId()));
+            return;
         }
         clear(work);
     }
 
-    /** 원본 순서가 없으면 null(맨 뒤). */
-    Integer position(MigrationStageWork work) {
+    /**
+     * 원본 순서가 없으면 null(맨 뒤). 스페이스 루트로 옮기는데 잡이 원본 스페이스 여럿을 대상 스페이스 여럿으로 나누면
+     * (사이트 내보내기) 원장의 루트 형제가 어느 대상 스페이스의 것인지 원장만으로는 모른다 — 다른 스페이스의 루트까지
+     * 세면 자리가 밀리므로(77 #3) 세지 않고 맨 뒤로 둔다.
+     */
+    Integer position(MigrationStageWork work, Long parentId) {
         if (work.siblingOrder() == null) {
+            return null;
+        }
+        if (parentId == null && multiSpace(work.jobId())) {
             return null;
         }
         Integer before = jdbc.queryForObject("""
@@ -93,8 +103,17 @@ public class PageMoves {
         return before == null ? 0 : before;
     }
 
-    private void clear(MigrationStageWork work) {
-        jdbc.update("UPDATE migration_item SET move_pending = false WHERE job_id = ? AND id = ?",
+    private boolean multiSpace(long jobId) {
+        Integer spaces = jdbc.queryForObject("""
+                SELECT count(DISTINCT COALESCE(target_space_id::text, create_space_key))
+                  FROM migration_space_mapping WHERE job_id = ?
+                """, Integer.class, jobId);
+        return spaces != null && spaces > 1;
+    }
+
+    /** 표시를 끈다(옮겼거나, 문서를 지금 부모 아래 새로 만들었다 — 77 #4). 켜져 있을 때만 쓴다. */
+    public void clear(MigrationStageWork work) {
+        jdbc.update("UPDATE migration_item SET move_pending = false WHERE job_id = ? AND id = ? AND move_pending",
                 work.jobId(), work.itemId());
     }
 }

@@ -164,6 +164,8 @@ public class ConfluenceDcResolveHandler implements MigrationStageHandler {
             ImportedPageWriter.ImportResult result = pageWriter.create(actorId, page);
             pageId = result.pageId();
             issues.addAll(result.issues());
+            // 지운 대상을 원본의 지금 부모 아래 새로 만들었다 — 남은 이동 표시는 끝났다(77 #4)
+            moves.clear(work);
         }
 
         // 문서가 생긴 **직후** 원장에 못박는다. 아래 첨부·제한·댓글은 위키가 잠깐 죽기만 해도

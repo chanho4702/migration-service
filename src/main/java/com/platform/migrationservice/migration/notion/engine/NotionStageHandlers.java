@@ -331,6 +331,8 @@ public class NotionStageHandlers {
                 ImportedPageWriter.ImportResult result = deps.pageWriter.create(actorId, page);
                 pageId = result.pageId();
                 issues.addAll(result.issues());
+                // 지운 대상을 원본의 지금 부모 아래 새로 만들었다 — 남은 이동 표시는 끝났다(77 #4)
+                deps.moves.clear(work);
             }
             deps.objectMappings.bindTargetPage(MAPPING_PROVIDER, work.sourceInstanceId(), canonicalId, pageId,
                     work.jobId());

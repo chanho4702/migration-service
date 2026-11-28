@@ -32,6 +32,7 @@ class DeltaIntakeHierarchyTest extends WikiImportTestSupport {
     @Autowired MigrationItemIntake intake;
     @Autowired MigrationDeltaService delta;
     @Autowired MigrationJobRepository jobs;
+    @Autowired PageMoves moves;
 
     @BeforeEach
     void setUp() {
@@ -63,6 +64,41 @@ class DeltaIntakeHierarchyTest extends WikiImportTestSupport {
         assertThat(rows.get("b").get("move_pending")).isEqualTo(false);
         assertThat(rows.values()).allSatisfy(row -> assertThat(((Number) row.get("last_seen_run")).longValue())
                 .isEqualTo(7L));
+    }
+
+    @Test
+    void 이동_표시가_남은_문서는_원본이_그대로여도_다음_델타가_다시_돌린다() {
+        // 78 #2(a) — 위키가 이동을 거부해 표시가 남으면 다음 델타가 다시 시도한다
+        MigrationJob job = jobWith(List.of(item("a", null, 0), item("b", "a", 0)));
+        jdbc.update("UPDATE migration_item SET move_pending = true WHERE job_id = ? AND external_object_id = 'b'",
+                job.getId());
+        int touched = intake.upsertDelta(job.getId(), 9L, List.of(item("a", null, 0), item("b", "a", 0)));
+        assertThat(touched).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT status FROM migration_item WHERE job_id = ? AND external_object_id = 'b'",
+                String.class, job.getId())).isEqualTo("PENDING");
+    }
+
+    @Test
+    void 대상_스페이스가_여럿인_잡에서_루트로_옮기는_자리는_세지_않고_맨_뒤다() {
+        // 77 #3 — 사이트 내보내기는 원본 스페이스마다 대상 스페이스가 다르다. 원장의 루트 형제는 스페이스를 모른다.
+        MigrationJob job = jobWith(List.of(item("a", null, 0), item("b", null, 1), item("c", null, 2)));
+        jdbc.update("UPDATE migration_item SET target_page_id = id WHERE job_id = ?", job.getId());
+        Long itemC = jdbc.queryForObject("SELECT id FROM migration_item WHERE job_id = ? AND external_object_id = 'c'",
+                Long.class, job.getId());
+        com.platform.migrationservice.migration.worker.MigrationStageWork work =
+                new com.platform.migrationservice.migration.worker.MigrationStageWork(job.getId(), itemC, "t",
+                        MigrationProvider.CONFLUENCE_ARCHIVE, "wiki.example.com", MigrationJobMode.IMPORT, 1L, 1L,
+                        com.platform.migrationservice.migration.model.MigrationStage.RESOLVE, "c", "1", "x",
+                        "archive:page/c", itemC, 2, 1);
+        assertThat(moves.position(work, null)).isEqualTo(2);
+        jdbc.update("INSERT INTO migration_space_mapping (job_id, source_space_key, target_space_id) VALUES (?, 'A', 1)",
+                job.getId());
+        assertThat(moves.position(work, null)).isEqualTo(2);
+        jdbc.update("INSERT INTO migration_space_mapping (job_id, source_space_key, target_space_id) VALUES (?, 'B', 2)",
+                job.getId());
+        assertThat(moves.position(work, null)).isNull();
+        // 부모 아래로 옮기는 자리는 그대로 센다(부모가 한 스페이스에 있다)
+        assertThat(moves.position(work, 99L)).isEqualTo(2);
     }
 
     @Test
