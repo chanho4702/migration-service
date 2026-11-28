@@ -48,6 +48,20 @@ class MigrationSecretTest extends WikiImportTestSupport {
     }
 
     @Test
+    void 키_없이_평문_자격증명이_남아_있으면_기동을_멈추고_평문이_없으면_그대로_뜬다() {
+        MigrationJob job = job();
+        sources.saveAndFlush(MigrationSource.of(job.getId(), "https://wiki.example.com", "ENG", "placeholder"));
+        SecretReencryptionRunner keyless = new SecretReencryptionRunner(jdbc, new MigrationSecretCipher(""));
+        // 암호문만 있으면 키가 없어도 뜬다(읽지 못할 뿐 평문이 새지 않는다).
+        assertThat(keyless.reencryptAll()).isZero();
+
+        jdbc.update("UPDATE migration_source SET auth_token = 'legacy-plain' WHERE job_id = ?", job.getId());
+        org.assertj.core.api.Assertions.assertThatThrownBy(keyless::reencryptAll)
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("MIGRATION_SECRET_KEY");
+        jdbc.update("DELETE FROM migration_source WHERE job_id = ?", job.getId());
+    }
+
+    @Test
     void 옛_평문_행은_재암호화되고_파기하면_비밀이_사라진다() {
         MigrationJob job = job();
         sources.saveAndFlush(MigrationSource.of(job.getId(), "https://wiki.example.com", "ENG", "placeholder"));

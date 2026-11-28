@@ -100,7 +100,8 @@ public class MigrationHistoryExtractor {
         try {
             content = client.historicalContent(credentials, work.externalObjectId(), number);
         } catch (MigrationStageException exception) {
-            if (ConfluenceDcCodes.UNAVAILABLE.equals(exception.getCode())) {
+            if (exception.isRetryable()) {
+                // 코드가 아니라 종류로 가른다(72 #1) — 일시 장애·속도 제한(DC_THROTTLED, 리미터 정지)을 삼키면 빠진 문서가 성공이 된다.
                 // 원본이 잠시 못 받는 상태다. 삼키면 이력 빠진 문서가 "성공"으로 남는다.
                 throw exception;
             }

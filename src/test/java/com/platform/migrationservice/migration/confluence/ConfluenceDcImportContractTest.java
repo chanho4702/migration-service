@@ -130,6 +130,19 @@ class ConfluenceDcImportContractTest extends WikiImportTestSupport {
     }
 
     @Test
+    void 댓글_이력_조회가_속도_제한을_받으면_삼키지_않고_미뤘다가_빠짐없이_옮긴다() {
+        dc.throttleOncePath = "/child/comment";
+        MigrationJob job = job();
+        discovery.discover(job.getId(), NOW);
+        migrations.start(ADMIN, job.getId(), NOW);
+        java.util.concurrent.atomic.AtomicLong tick = new java.util.concurrent.atomic.AtomicLong();
+        worker.drain(job.getId(), 100, () -> NOW.plusSeconds(3600 * tick.incrementAndGet()));
+
+        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus()).isEqualTo(MigrationJobStatus.COMPLETED);
+        assertThat(wiki.commentsOf(wiki.pageTitled("서비스 운영 가이드").id)).hasSize(2);
+    }
+
+    @Test
     void 이력은_위키_보관_개수_빼기_1까지만_옮기고_가장_오래된_판부터_뺀다() {
         wiki.revisionKeepCount = 3; // 현재본 1 + 이력 2
 

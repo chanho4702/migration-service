@@ -115,6 +115,34 @@ class MigrationFinalizerTest extends WikiImportTestSupport {
     }
 
     @Test
+    void 취소하면_열린_실행과_도는_발견도_같은_트랜잭션에서_닫힌다() {
+        MigrationJob job = jobs.save(MigrationJob.create(MigrationProvider.CONFLUENCE_DC, "127.0.0.1", spaceId, ADMIN,
+                MigrationJobMode.IMPORT));
+        sources.save(MigrationSource.of(job.getId(), dc.baseUrl(), "ENG", "test-token"));
+        discovery.discover(job.getId(), NOW);
+        migrations.start(ADMIN, job.getId(), NOW);
+        // 델타 발견이 도는 중이었다고 치자.
+        jdbc.update("""
+                UPDATE migration_job SET discovery_state = 'RUNNING', discovery_owner = 'n1', discovery_token = 't1',
+                       discovery_lease_expires_at = now() + interval '5 minutes' WHERE id = ?
+                """, job.getId());
+
+        migrations.cancel(ADMIN, job.getId(), NOW);
+
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM migration_run WHERE job_id = ? AND completed_at IS NULL",
+                Long.class, job.getId())).isZero();
+        assertThat(jdbc.queryForObject("SELECT status FROM migration_run WHERE job_id = ?", String.class, job.getId()))
+                .isEqualTo("CANCELLED");
+        var row = jdbc.queryForMap("SELECT discovery_state, discovery_error, discovery_token, discovery_lease_expires_at "
+                + "FROM migration_job WHERE id = ?", job.getId());
+        assertThat(row.get("discovery_state")).isEqualTo("FAILED");
+        assertThat(row.get("discovery_error")).isEqualTo("JOB_CANCELLED");
+        assertThat(row.get("discovery_token")).isNull();
+        assertThat(row.get("discovery_lease_expires_at")).isNull();
+        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus()).isEqualTo(MigrationJobStatus.CANCELLED);
+    }
+
+    @Test
     void 마무리_중_일시정지하면_단계를_접고_재개하면_소진_판정부터_다시_마무리한다() {
         MigrationJob job = jobs.save(MigrationJob.create(MigrationProvider.CONFLUENCE_DC, "127.0.0.1", spaceId, ADMIN,
                 MigrationJobMode.IMPORT));

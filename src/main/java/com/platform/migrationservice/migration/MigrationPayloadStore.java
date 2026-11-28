@@ -190,18 +190,27 @@ public class MigrationPayloadStore {
         return rows.get(0);
     }
 
+    /** 스테이징이 꽉 찼다 — 산출물을 쓰지 않고 시도 수 없이 미룬다. */
+    public static final String STAGING_FULL = "STAGING_FULL";
+
     static String refFor(long jobId, long itemId, MigrationPayloadKind kind) {
         return "payloads/" + jobId + "/" + (itemId / 1000) + "/" + itemId + "." + kind.name().toLowerCase() + ".gz";
     }
 
     private long writeFile(String ref, String body) {
         Path target = staging.dir().resolve(ref).normalize();
+        byte[] raw = body.getBytes(StandardCharsets.UTF_8);
+        // 쓰기 전에 자리를 잡는다(72 #6) — gzip 결과의 상한(원문 + 헤더·블록 여유)만큼. 자리가 없으면 쓰지 않고 미룬다.
+        long reserve = raw.length + raw.length / 1000 + 1024;
+        if (!staging.tryReserve(reserve)) {
+            throw MigrationStageException.throttled(STAGING_FULL, java.time.Duration.ofMinutes(1));
+        }
         try {
             Files.createDirectories(target.getParent());
             long previous = Files.exists(target) ? Files.size(target) : 0;
             Path tmp = Files.createTempFile(target.getParent(), ".payload", ".tmp");
             try (OutputStream out = new GZIPOutputStream(Files.newOutputStream(tmp), 64 * 1024)) {
-                out.write(body.getBytes(StandardCharsets.UTF_8));
+                out.write(raw);
             }
             long size = Files.size(tmp);
             try {
@@ -214,6 +223,8 @@ public class MigrationPayloadStore {
         } catch (IOException e) {
             // 볼륨이 찼거나 권한이 없다 — 재시도 가능한 실패로 올린다(디스크가 비면 이어 간다).
             throw new MigrationStageException("MIGRATION_PAYLOAD_WRITE_FAILED", true, e);
+        } finally {
+            staging.release(reserve);
         }
     }
 

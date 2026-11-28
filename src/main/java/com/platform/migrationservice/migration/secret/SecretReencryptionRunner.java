@@ -32,9 +32,15 @@ public class SecretReencryptionRunner implements ApplicationRunner {
                 "SELECT job_id, auth_token FROM migration_source WHERE auth_token IS NOT NULL");
         if (!cipher.isConfigured()) {
             long plaintext = rows.stream().filter(r -> !MigrationSecretCipher.isEncrypted((String) r.get("auth_token"))).count();
+            if (plaintext > 0) {
+                // fail-closed(72 #3): 키 없이 평문 자격증명을 그대로 두면 워커가 평문을 계속 쓰고 DB·백업에 평문이 남는다.
+                // 키를 넣고 다시 띄우면 기동 때 전부 암호화된다. 평문 행이 없으면(키 없는 설치) 그대로 뜬다.
+                throw new IllegalStateException(("MIGRATION_SECRET_KEY가 비어 있는데 평문 원본 자격증명 %d건이 남아 있다 — "
+                        + "키를 설정하고 다시 기동하라(기동 때 암호화된다). 이관 엔진을 멈춘다").formatted(plaintext));
+            }
             if (!rows.isEmpty()) {
-                log.warn("MIGRATION_SECRET_KEY가 비어 있다 — 원본 자격증명 {}건(평문 {}건)을 암호화하지 못했다. 새 잡은 비밀을 저장할 수 없다",
-                        rows.size(), plaintext);
+                log.warn("MIGRATION_SECRET_KEY가 비어 있다 — 암호화된 원본 자격증명 {}건을 읽을 수 없다. 새 잡은 비밀을 저장할 수 없다",
+                        rows.size());
             }
             return 0;
         }

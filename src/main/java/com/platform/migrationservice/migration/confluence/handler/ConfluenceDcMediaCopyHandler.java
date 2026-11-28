@@ -163,9 +163,7 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
         // 첨부를 blob 원장에 먼저 올린다(W2) — 진행·바이트 집계와 재시도 시 "이미 받은 것"의 정본이 된다.
         List<DiscoveredBlob> declared = new ArrayList<>();
         for (SourceAttachment file : files) {
-            if (file.size() > properties.maxAttachmentBytes()) {
-                continue;
-            }
+            // 상한을 넘는 첨부도 원장에 올린다(72 #11) — 데드레터로 남아야 결말·첨부 재시도·대조가 그 손실을 안다.
             declared.add(new DiscoveredBlob(work.externalObjectId(), blobKey(work, file), locator(pageId, file),
                     file.filename(), file.mediaType(), file.size() > 0 ? file.size() : null, null,
                     String.valueOf(file.version())));
@@ -178,12 +176,15 @@ public class ConfluenceDcMediaCopyHandler implements MigrationStageHandler {
         }
 
         for (SourceAttachment file : files) {
+            BlobLedger.BlobRow row = rows.get(MigrationItem.sourceKeyFor(blobKey(work, file)));
             if (file.size() > properties.maxAttachmentBytes()) {
+                if (row != null && !row.completed()) {
+                    blobs.deadLetter(work.jobId(), row.id(), ConfluenceDcIssues.ATTACHMENT_TOO_LARGE, Instant.now());
+                }
                 issues.add(MigrationStageIssue.warning(ConfluenceDcIssues.ATTACHMENT_TOO_LARGE,
                         "attachment:" + file.filename()));
                 continue;
             }
-            BlobLedger.BlobRow row = rows.get(MigrationItem.sourceKeyFor(blobKey(work, file)));
             if (row == null) {
                 continue;
             }

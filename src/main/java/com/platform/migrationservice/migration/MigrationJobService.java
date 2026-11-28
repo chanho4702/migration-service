@@ -469,6 +469,17 @@ public class MigrationJobService {
         finalizer.abandon(jobId); // 마무리 중이었어도 단계를 접는다(상태 CHECK: 단계는 RUNNING에서만)
         job.cancel(now);
         forgetCredentialsIfRequested(job, now);
+        jobs.saveAndFlush(job); // 아래 JDBC 갱신을 엔티티 flush가 되돌리지 않게 먼저 내보낸다
+        // 취소와 같은 트랜잭션에서 보조 상태도 닫는다(72 #12) — 열린 실행은 CANCELLED로, 도는 발견은 종료 + lease·토큰 해제.
+        // 발견 상태에 CANCELLED 값은 없으므로(스키마 변경 없이) FAILED + 오류 JOB_CANCELLED로 닫는다.
+        jdbcTemplate.update("UPDATE migration_run SET status = 'CANCELLED', completed_at = ? WHERE job_id = ? AND completed_at IS NULL",
+                java.sql.Timestamp.from(now), jobId);
+        jdbcTemplate.update("""
+                UPDATE migration_job SET discovery_state = 'FAILED', discovery_error = 'JOB_CANCELLED',
+                       discovery_owner = NULL, discovery_token = NULL, discovery_lease_expires_at = NULL,
+                       discovery_finished_at = ?
+                 WHERE id = ? AND discovery_state = 'RUNNING'
+                """, java.sql.Timestamp.from(now), jobId);
         return MigrationJobResponse.from(job, counters.read(jobId).total("PAGE"));
     }
 

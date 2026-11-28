@@ -197,6 +197,23 @@ class ConfluenceDcDeltaTest extends WikiImportTestSupport {
                 + "AND run_token = 'dead-node'", job.getId())).isZero();
     }
 
+    @Test
+    void 델타_발견이_실패하면_소진돼도_완료가_아니라_실패로_끝난다() {
+        MigrationJob job = full("REPORT");
+        dc.failListRequestOnce(0);
+        dc.resetCounters();
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> delta.startDelta(ADMIN, job.getId(), NOW, true))
+                .isInstanceOf(com.platform.migrationservice.migration.worker.MigrationStageException.class);
+        worker.drain(job.getId(), 10_000, () -> NOW);
+
+        // 원본 목록을 끝까지 못 봤다 — 원장만 보고 COMPLETED라 하지 않는다(72 #2).
+        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus()).isEqualTo(MigrationJobStatus.FAILED);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM migration_issue WHERE job_id = ? AND item_id IS NULL AND code = ?",
+                Long.class, job.getId(), com.platform.migrationservice.migration.worker.MigrationWorkerService.DISCOVERY_INCOMPLETE))
+                .isEqualTo(1);
+    }
+
     private MigrationJob full(String propagateDeletes) {
         MigrationJob job = MigrationJob.create(MigrationProvider.CONFLUENCE_DC, "127.0.0.1", spaceId, ADMIN,
                 MigrationJobMode.IMPORT);

@@ -60,6 +60,9 @@ public class FakeConfluenceDcServer {
     }
 
     /** 페이지 목록 요청의 n번째(0부터)에서 500을 한 번 준다 — 발견 중단을 흉내 낸다. */
+    /** 경로에 이 조각이 든 다음 요청 한 건을 429로(댓글·이력 속도 제한 전파 확인). */
+    public volatile String throttleOncePath;
+
     /** 앞으로 이만큼의 child/page 요청을 500으로 실패시킨다(형제 순서 일시 장애). */
     public final java.util.concurrent.atomic.AtomicInteger childFailures = new java.util.concurrent.atomic.AtomicInteger();
 
@@ -126,6 +129,13 @@ public class FakeConfluenceDcServer {
                     respond(exchange, 500, "{}");
                     return;
                 }
+            }
+            String fragment = throttleOncePath;
+            if (fragment != null && path.contains(fragment)) {
+                throttleOncePath = null;
+                exchange.getResponseHeaders().add("Retry-After", "1");
+                respond(exchange, 429, "{}");
+                return;
             }
             double p = throttleProbability;
             if (p > 0) {

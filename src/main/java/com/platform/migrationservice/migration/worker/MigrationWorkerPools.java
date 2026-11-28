@@ -159,6 +159,11 @@ public class MigrationWorkerPools implements SmartLifecycle {
         if (lane == MigrationLane.BYTES && !staging.acceptsBytes()) {
             return false;
         }
+        if (lane == MigrationLane.META && !staging.acceptsBytes()) {
+            // META도 산출물(스냅샷·IR)을 스테이징에 쓴다(72 #6) — 꽉 찼으면 새로 집지 않는다. WRITE는 끝내면서 산출물을
+            // 지우므로 막지 않는다(막으면 비울 수단이 없다).
+            return false;
+        }
         if (lane == MigrationLane.META) {
             long backlog = writeBacklog(job.getId());
             return backlog < properties.writeBacklogLimit();

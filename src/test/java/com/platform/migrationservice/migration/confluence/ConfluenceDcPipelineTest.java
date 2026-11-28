@@ -270,6 +270,11 @@ class ConfluenceDcPipelineTest extends WikiImportTestSupport {
         assertThat(page.content).doesNotContain("attachment:topology.png");
 
         assertThat(issueCodes(job.getId())).contains("ATTACHMENT_TOO_LARGE");
+        // 상한 초과 첨부도 원장에 데드레터로 남는다(72 #11) — 결말이 경고와 함께 완료가 되고, 첨부 재시도·대조가 안다.
+        assertThat(jdbc.queryForObject("SELECT status || ':' || last_error_code FROM migration_blob WHERE job_id = ? "
+                + "AND filename = 'huge.bin'", String.class, job.getId())).isEqualTo("DEAD_LETTER:ATTACHMENT_TOO_LARGE");
+        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus())
+                .isEqualTo(MigrationJobStatus.COMPLETED_WITH_WARNINGS);
         // 본문을 다시 눌렀어도 리비전은 하나다 — 이관은 한 번의 저장이다.
         assertThat(page.revisions).hasSize(1);
         // 현재 리비전의 본문도 함께 눌렸다 — 이력과 현재가 어긋나면 안 된다.
@@ -325,8 +330,9 @@ class ConfluenceDcPipelineTest extends WikiImportTestSupport {
         // 백오프가 지난 뒤 재시도 — 같은 문서를 갱신 경로로 마저 마무리한다.
         worker.drain(job.getId(), 100, () -> NOW.plusSeconds(120));
 
+        // 상한을 넘은 huge.bin이 데드레터라 경고와 함께 완료(72 #11).
         assertThat(jobs.findById(job.getId()).orElseThrow().getStatus())
-                .isEqualTo(MigrationJobStatus.COMPLETED);
+                .isEqualTo(MigrationJobStatus.COMPLETED_WITH_WARNINGS);
         assertThat(wiki.pageCount()).isEqualTo(1);
         FakeWikiImportServer.FakePage page = wiki.pageTitled("서비스 운영 가이드");
         assertThat(page.attachments).extracting(file -> file.filename)

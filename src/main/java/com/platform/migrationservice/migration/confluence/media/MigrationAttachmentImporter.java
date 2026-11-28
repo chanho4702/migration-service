@@ -140,7 +140,7 @@ public class MigrationAttachmentImporter {
             byFilename.put(entry.filename(), new Registered.Entry(uploaded.attachmentId(),
                     uploaded.inlineUrl(), uploaded.downloadUrl(), entry.contentType()));
         } catch (MigrationStageException exception) {
-            if (WikiImportCodes.UNAVAILABLE.equals(exception.getCode())) {
+            if (exception.isRetryable()) { // 429(THROTTLED)도 — 코드가 아니라 종류로(72 #1)
                 throw exception;
             }
             issues.add(MigrationStageIssue.warning(ConfluenceDcIssues.ATTACHMENT_NOT_COPIED,

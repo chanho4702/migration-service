@@ -56,6 +56,8 @@ public class MigrationWorkerService {
 
     /** 색인 보류 잡의 마감 재색인 요청이 실패했다 — 옮긴 문서가 검색에 안 잡힌다. */
     public static final String REINDEX_FAILED = "REINDEX_FAILED";
+    /** 원본 발견이 실패한 채 항목이 소진됐다 — 결말 FAILED(발견을 다시 돌려 끝까지 마친 뒤 델타를 다시). */
+    public static final String DISCOVERY_INCOMPLETE = "DISCOVERY_INCOMPLETE";
 
     private static final Duration DEFER_MIN = Duration.ofSeconds(30);
     private static final Duration DEFER_MAX = Duration.ofMinutes(10);
@@ -256,7 +258,12 @@ public class MigrationWorkerService {
         long dead = snapshot.count("PAGE", MigrationItemStatus.DEAD_LETTER);
         long skipped = snapshot.count("PAGE", MigrationItemStatus.SKIPPED);
         long deadBlobs = snapshot.count("BLOB", MigrationItemStatus.DEAD_LETTER);
-        MigrationJobStatus outcome = dead > 0 ? MigrationJobStatus.FAILED
+        // 발견이 실패한 채 소진됐다(델타 발견 실패 — 72 #2) — 원본 목록을 끝까지 못 봤으니 원장만 보고 완료라 할 수 없다.
+        boolean discoveryFailed = job.getDiscoveryState() == MigrationDiscoveryState.FAILED;
+        if (discoveryFailed) {
+            jobIssues.record(jobId, MigrationIssueSeverity.ERROR, DISCOVERY_INCOMPLETE, "job:" + jobId);
+        }
+        MigrationJobStatus outcome = dead > 0 || discoveryFailed ? MigrationJobStatus.FAILED
                 : skipped > 0 || deadBlobs > 0 ? MigrationJobStatus.COMPLETED_WITH_WARNINGS
                 : MigrationJobStatus.COMPLETED;
         // 내구성 마감(64 #2): 여기서 terminal로 바꾸지 않는다. 결말을 정해 두고 링크 정리 → 대조 → 재색인을 원장에서

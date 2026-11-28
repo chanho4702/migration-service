@@ -67,6 +67,23 @@ class MigrationPayloadStoreTest extends WikiImportTestSupport {
     }
 
     @Test
+    void 스테이징에_자리가_없으면_산출물을_쓰기_전에_미루고_파일도_행도_남기지_않는다() {
+        MigrationItem item = item();
+        // 상한 1KiB 볼륨(같은 디렉터리) — 10KiB 본문은 쓰기 전 예약에서 거절된다(72 #6).
+        StagingVolume tiny = new StagingVolume(staging.dir().toString(), 1024, 1.0);
+        MigrationPayloadStore small = new MigrationPayloadStore(rows, jdbc, tiny);
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> small.write(item.getId(), MigrationPayloadKind.SNAPSHOT,
+                        "x".repeat(10_000)))
+                .isInstanceOf(com.platform.migrationservice.migration.worker.MigrationStageException.class)
+                .satisfies(e -> assertThat(((com.platform.migrationservice.migration.worker.MigrationStageException) e)
+                        .isDeferral()).isTrue());
+        assertThat(rows.count()).isZero();
+        assertThat(tiny.trackedBytes()).isZero();
+        assertThat(tiny.reservedBytes()).as("거절된 예약은 남지 않는다").isZero();
+    }
+
+    @Test
     void 항목이_끝나면_중간_산출물을_지우고_마크다운은_남긴다() {
         MigrationItem item = item();
         store.write(item.getId(), MigrationPayloadKind.SNAPSHOT, "{}");
