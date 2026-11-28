@@ -26,6 +26,8 @@ public final class NotionIssues {
     public static final String BLOCKED = "NOTION_BLOCKED";
     public static final String REJECTED = "NOTION_REJECTED";
     public static final String DATA_SOURCE_TRUNCATED = "NOTION_DATA_SOURCE_TRUNCATED";
+    /** 데이터베이스 문서의 표를 행·바이트 상한에서 잘랐다(행 문서는 모두 옮긴다). */
+    public static final String DATABASE_TABLE_CAPPED = "NOTION_DATABASE_TABLE_CAPPED";
     public static final String PARENT_NOT_FOUND = "NOTION_PARENT_NOT_FOUND";
     public static final String MEDIA_TRANSFER_PENDING = "NOTION_MEDIA_TRANSFER_PENDING";
     public static final String VERIFY_PAGE_MISSING = "NOTION_VERIFY_PAGE_MISSING";

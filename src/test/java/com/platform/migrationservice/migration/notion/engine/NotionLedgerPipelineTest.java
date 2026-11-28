@@ -89,6 +89,8 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
     @Autowired FakePermissionClient permissions;
     @Autowired NotionExportSessions sessions;
     @Autowired NotionApiDiscoverySource apiDiscovery;
+    @Autowired NotionApiExtractHandler apiExtract;
+    @Autowired com.platform.migrationservice.migration.delta.MigrationDeltaService delta;
     @Autowired com.platform.migrationservice.migration.MigrationBlobRetryService blobRetry;
     @Autowired com.platform.migrationservice.migration.MigrationItemIntake intake;
     @Value("${platform.migration.source-dir}") String sourceDir;
@@ -316,6 +318,112 @@ class NotionLedgerPipelineTest extends WikiImportTestSupport {
             assertThat(page.revisions).hasSize(revisions.get(page.id));
             assertThat(page.content).doesNotContain("](attachment:");
         });
+    }
+
+    @Test
+    void DB_행_커서에서_이어_받아도_형제_순서를_이어_센다() {
+        // Codex 72 #10 — data source 두 개, 첫 data source의 행을 넣은 직후 끊고 잇는다. 둘째 행이 순번 0을 다시 받으면 안 된다.
+        Ids ids = seedNotion();
+        java.util.LinkedHashMap<String, List<com.fasterxml.jackson.databind.JsonNode>> sourcesById = new java.util.LinkedHashMap<>();
+        sourcesById.put(UUID.randomUUID().toString(), List.of(page(ids.row(), "첫 행", "green")));
+        sourcesById.put(UUID.randomUUID().toString(), List.of(page(ids.row2(), "둘째 행", "default")));
+        NOTION.putDatabase(ids.database(), sourcesById);
+        MigrationJob job = apiJob("workspace-order", ids.root());
+        Map<String, String> checkpoints = new java.util.concurrent.ConcurrentHashMap<>();
+        java.util.Set<String> done = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        boolean[] stop = {false};
+        boolean[] armed = {true};
+        com.platform.migrationservice.migration.discovery.DiscoveryContext context =
+                new com.platform.migrationservice.migration.discovery.DiscoveryContext() {
+                    public long jobId() { return job.getId(); }
+                    public Instant now() { return NOW; }
+                    public MigrationSource source() { return sources.findById(job.getId()).orElseThrow(); }
+                    public java.util.Optional<String> cursor(String key) { return java.util.Optional.ofNullable(checkpoints.get(key)); }
+                    public boolean isDone(String key) { return done.contains(key); }
+                    public int accept(String key, String next, List<com.platform.migrationservice.migration.discovery.DiscoveredItem> batch) {
+                        checkpoints.put(key, next);
+                        if (armed[0] && batch.stream().anyMatch(item -> ids.database().equals(item.parentExternalId()))) {
+                            stop[0] = true;
+                        }
+                        return intake.upsertBatch(job.getId(), batch);
+                    }
+                    public int acceptBlobs(List<com.platform.migrationservice.migration.discovery.DiscoveredBlob> blobs) { return 0; }
+                    public void markDone(String key, String last) { checkpoints.put(key, last); done.add(key); }
+                    public void recordSourceName(String name) { }
+                    public boolean keepGoing() { return !stop[0]; }
+                };
+
+        apiDiscovery.discover(context);
+        assertThat(checkpoints.get(NotionApiDiscoverySource.EXPAND)).contains("\"accepted\":1");
+        armed[0] = false;
+        stop[0] = false;
+        apiDiscovery.discover(context);
+
+        assertThat(jdbc.queryForList("SELECT sibling_order FROM migration_item WHERE job_id = ? "
+                        + "AND parent_external_id = ? ORDER BY sibling_order", Integer.class, job.getId(), ids.database()))
+                .containsExactly(0, 1);
+    }
+
+    @Test
+    void 큰_데이터베이스는_표만_상한에서_자르고_행_문서는_모두_옮긴다() throws Exception {
+        // Codex 72 #4 — 행 전체 응답을 한 스냅샷에 모으면 힙이 행 수에 비례한다. 표는 상한까지만, 행은 하위 문서로 전부.
+        Ids ids = seedNotion();
+        int rowsBefore = apiExtract.tableRows;
+        apiExtract.tableRows = 1;
+        try {
+            MigrationJob job = apiJob("workspace-capped", ids.root());
+            runner.runNow(job.getId(), NOW);
+            migrations.start(ADMIN, job.getId(), NOW);
+            java.util.concurrent.atomic.AtomicLong tick = new java.util.concurrent.atomic.AtomicLong();
+            worker.drain(job.getId(), 500, () -> NOW.plusSeconds(3600 * tick.incrementAndGet()));
+
+            assertThat(wiki.pageCount()).isEqualTo(5);
+            String table = wiki.page(targetOf("workspace-capped", ids.database())).content;
+            assertThat(table).contains("[첫 행](").doesNotContain("[둘째 행](")
+                    .contains("표에는 앞 1행만 담았습니다");
+            assertThat(issueCodes(job.getId())).contains(NotionIssues.DATABASE_TABLE_CAPPED);
+            assertThat(jobs.findById(job.getId()).orElseThrow().getStatus())
+                    .isIn(MigrationJobStatus.COMPLETED, MigrationJobStatus.COMPLETED_WITH_WARNINGS);
+        } finally {
+            apiExtract.tableRows = rowsBefore;
+        }
+    }
+
+    @Test
+    void 같은_경로의_내보내기를_바꿔_끼운_델타는_캐시된_옛_세션이_아니라_새_파일을_읽는다() throws Exception {
+        // Codex 72 #5 — 세션 캐시가 옛 아카이브를 돌려주면 델타가 "바뀐 것 0"으로 끝난다
+        String page = "11111111-2222-4333-8444-555555555555";
+        String compact = page.replace("-", "");
+        java.util.function.Consumer<String> export = body -> {
+            try {
+                SyntheticNotionExport.zip(exportDir.resolve("Export-Part-1.zip"), zip -> put(zip,
+                        "문서 " + compact + ".html",
+                        "<html><head><title>문서</title></head><body><article id=\"" + page
+                                + "\" class=\"page sans\"><header><h1 class=\"page-title\">문서</h1></header>"
+                                + "<div class=\"page-body\"><p class=\"\">" + body + "</p></div></article></body></html>"));
+            } catch (IOException exception) {
+                throw new UncheckedIOException(exception);
+            }
+        };
+        export.accept("첫 본문");
+        MigrationJob job = exportJob("workspace-delta");
+        runner.runNow(job.getId(), NOW);
+        migrations.start(ADMIN, job.getId(), NOW);
+        java.util.concurrent.atomic.AtomicLong tick = new java.util.concurrent.atomic.AtomicLong();
+        worker.drain(job.getId(), 500, () -> NOW.plusSeconds(3600 * tick.incrementAndGet()));
+        long target = targetOf("workspace-delta", page);
+        assertThat(wiki.page(target).content).contains("첫 본문");
+        String oldRef = jdbc.queryForObject("SELECT payload_ref FROM migration_item WHERE job_id = ?", String.class,
+                job.getId());
+
+        // 같은 경로에 바뀐 내보내기 — 이 노드의 세션 캐시에는 옛 아카이브가 열려 있다
+        export.accept("바뀐 본문이 훨씬 더 길어져서 zip 안 좌표도 달라진다");
+        delta.startDelta(ADMIN, job.getId(), NOW.plusSeconds(3600 * tick.incrementAndGet()), true);
+        worker.drain(job.getId(), 500, () -> NOW.plusSeconds(3600 * tick.incrementAndGet()));
+
+        assertThat(wiki.page(target).content).contains("바뀐 본문").doesNotContain("첫 본문");
+        assertThat(jdbc.queryForObject("SELECT payload_ref FROM migration_item WHERE job_id = ?", String.class,
+                job.getId())).isNotEqualTo(oldRef);
     }
 
     /* ── 도구 ─────────────────────────────────────────────── */

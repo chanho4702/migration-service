@@ -217,7 +217,8 @@ public class NotionApiDiscoverySource implements MigrationDiscoverySource {
         NotionDataSourceReader reader = new NotionDataSourceReader(client);
         JsonNode sources = database.path("data_sources");
         int firstSource = partial == null ? 0 : partial.source();
-        int order = 0;
+        // 이어 받을 때 형제 순서를 이어 센다(Codex 72 #10) — 0부터 다시 세면 남은 행이 앞 행과 같은·낮은 순번을 받는다
+        int order = partial == null ? 0 : partial.accepted();
         for (int index = firstSource; index < sources.size(); index++) {
             String sourceId = NotionApiClient.id(sources.get(index).path("id").asText(""));
             String rowCursor = partial != null && index == firstSource ? partial.rowCursor() : null;
@@ -230,8 +231,8 @@ public class NotionApiDiscoverySource implements MigrationDiscoverySource {
                 }
                 rowCursor = page.nextCursor();
                 Cursor.Partial next = rowCursor == null
-                        ? new Cursor.Partial(node.itemId(), 0, index + 1, null)
-                        : new Cursor.Partial(node.itemId(), 0, index, rowCursor);
+                        ? new Cursor.Partial(node.itemId(), order, index + 1, null)
+                        : new Cursor.Partial(node.itemId(), order, index, rowCursor);
                 context.accept(EXPAND, new Cursor(after, next).write(objectMapper), items);
             } while (rowCursor != null);
         }
@@ -287,7 +288,7 @@ public class NotionApiDiscoverySource implements MigrationDiscoverySource {
     /** 크기가 일정한 체크포인트. */
     record Cursor(long after, Partial partial) {
 
-        /** 펼치는 중인 항목 — 페이지면 넣은 자식 수, DB면 (data source 순번, 행 커서). */
+        /** 펼치는 중인 항목 — 페이지면 넣은 자식 수, DB면 넣은 행 수(형제 순번)·(data source 순번, 행 커서). */
         record Partial(long item, int accepted, int source, String rowCursor) {
         }
 

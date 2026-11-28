@@ -108,45 +108,68 @@ public class NotionExportSessions {
      * 아카이브 거부(포맷·폭탄·경로)는 비재시도, IO는 재시도 실패로 올린다.
      */
     public Lease lease(long jobId, MigrationSource source) {
+        // 원본 세대 = 이 잡의 마지막 실행(migration_run) id. 델타를 시작하면 새 실행 행이 생기므로, 어느 노드든 다음
+        // 대여에서 옛 세션을 버리고 다시 열어 지문을 다시 잰다(Codex 72 #5 — 같은 경로의 내보내기를 바꿔 끼운 델타가
+        // 캐시된 옛 아카이브를 읽던 결함). 노드 사이 무효화 신호 없이 원장 하나로 맞춘다.
+        long generation = generation(jobId);
         synchronized (sessions) {
             evictIdle();
             Entry existing = sessions.get(jobId);
-            if (existing != null) {
+            if (existing != null && existing.generation >= generation) {
                 existing.refs++;
                 existing.lastUsed = System.nanoTime();
-                return new Lease(jobId, existing.session);
+                return new Lease(existing);
+            }
+            if (existing != null) {
+                retire(jobId, existing);
             }
         }
         Session created = open(jobId, source);
         synchronized (sessions) {
             Entry raced = sessions.get(jobId);
-            if (raced != null) {
+            if (raced != null && raced.generation >= generation) {
                 closeQuietly(created);
                 raced.refs++;
                 raced.lastUsed = System.nanoTime();
-                return new Lease(jobId, raced.session);
+                return new Lease(raced);
+            }
+            if (raced != null) {
+                retire(jobId, raced);
             }
             makeRoom();
-            Entry entry = new Entry(created);
+            Entry entry = new Entry(created, generation);
             entry.refs = 1;
             sessions.put(jobId, entry);
-            return new Lease(jobId, created);
+            return new Lease(entry);
+        }
+    }
+
+    /** 원장에서 이 잡의 원본 세대. 실행 행이 없으면 0. */
+    private long generation(long jobId) {
+        Long latest = jdbc.queryForObject("SELECT max(id) FROM migration_run WHERE job_id = ?", Long.class, jobId);
+        return latest == null ? 0 : latest;
+    }
+
+    /** 캐시에서 뺀다. 빌려 간 곳이 남아 있으면 마지막 반납 때 닫는다. */
+    private void retire(long jobId, Entry entry) {
+        sessions.remove(jobId, entry);
+        entry.retired = true;
+        if (entry.refs == 0) {
+            closeQuietly(entry.session);
         }
     }
 
     /** 빌린 세션. 닫으면 반납한다(세션 자체는 유휴 정리가 닫는다). 두 번 닫아도 한 번만 반납한다. */
     public final class Lease implements AutoCloseable {
-        private final long jobId;
-        private final Session session;
+        private final Entry entry;
         private boolean released;
 
-        private Lease(long jobId, Session session) {
-            this.jobId = jobId;
-            this.session = session;
+        private Lease(Entry entry) {
+            this.entry = entry;
         }
 
         public Session session() {
-            return session;
+            return entry.session;
         }
 
         @Override
@@ -156,10 +179,10 @@ public class NotionExportSessions {
                     return;
                 }
                 released = true;
-                Entry entry = sessions.get(jobId);
-                if (entry != null && entry.session == session) {
-                    entry.refs = Math.max(0, entry.refs - 1);
-                    entry.lastUsed = System.nanoTime();
+                entry.refs = Math.max(0, entry.refs - 1);
+                entry.lastUsed = System.nanoTime();
+                if (entry.retired && entry.refs == 0) {
+                    closeQuietly(entry.session);
                 }
             }
         }
@@ -191,11 +214,14 @@ public class NotionExportSessions {
     /** 세션 한 칸 — 빌려 간 수와 마지막 사용 시각. */
     private static final class Entry {
         private final Session session;
+        private final long generation;
         private int refs;
+        private boolean retired;
         private long lastUsed = System.nanoTime();
 
-        private Entry(Session session) {
+        private Entry(Session session, long generation) {
             this.session = session;
+            this.generation = generation;
         }
     }
 
@@ -412,13 +438,25 @@ public class NotionExportSessions {
         for (Path file : files) {
             out.append(ordinal++).append('|').append(paths.relativize(file)).append('|');
             try {
-                out.append(Files.size(file)).append('|').append(Files.getLastModifiedTime(file).toMillis());
+                out.append(Files.size(file)).append('|').append(Files.getLastModifiedTime(file).toMillis())
+                        .append('|').append(headHash(file));
             } catch (IOException exception) {
                 out.append('?');
             }
             out.append(';');
         }
         return NotionExportDiscoverySource.sha256(out.toString());
+    }
+
+    /** 파일 앞 64KB의 sha256 — 크기·수정 시각을 그대로 둔 채 바꿔 끼운 파일(복사 도구의 시각 보존)도 알아본다. */
+    private static String headHash(Path file) throws IOException {
+        try (java.io.InputStream input = Files.newInputStream(file)) {
+            java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+            digest.update(input.readNBytes(64 * 1024));
+            return java.util.HexFormat.of().formatHex(digest.digest());
+        } catch (java.security.NoSuchAlgorithmException exception) {
+            throw new IllegalStateException(exception);
+        }
     }
 
     private static void closeParts(List<NotionExportPart> parts) {

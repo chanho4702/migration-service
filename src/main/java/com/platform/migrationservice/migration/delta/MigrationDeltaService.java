@@ -166,16 +166,30 @@ public class MigrationDeltaService implements DeltaScanListener {
     public void scanned(long jobId, long runId, Instant now, long touched) {
         // 이번 실행에서 본 것은 0, 못 본 것은 +1 (이미 끝난 결말 — 처리 중인 것은 세지 않는다).
         // id 구간으로 잘라 짧은 트랜잭션 여러 개로 — 한 문장으로 수백만 행을 고치면 잠금·WAL이 한 트랜잭션에 몰린다.
-        Long maxId = jdbc.queryForObject("SELECT max(id) FROM migration_item WHERE job_id = ?", Long.class, jobId);
-        long top = maxId == null ? 0 : maxId;
-        for (long from = 0; from < top; from += CHUNK * 10L) {
-            long to = Math.min(top, from + CHUNK * 10L);
-            long lower = from;
+        // 구간은 이 잡의 실제 행으로 자른다(Codex 72 #7) — 전역 시퀀스가 앞 잡들로 10억까지 갔어도 빈 트랜잭션을 돌지 않는다.
+        long lower = 0;
+        while (true) {
+            List<Long> bound = jdbc.queryForList("""
+                    SELECT id FROM migration_item WHERE job_id = ? AND id > ? ORDER BY id OFFSET ? LIMIT 1
+                    """, Long.class, jobId, lower, CHUNK * 10 - 1);
+            Long upper = bound.isEmpty()
+                    ? jdbc.queryForObject("SELECT max(id) FROM migration_item WHERE job_id = ? AND id > ?", Long.class,
+                    jobId, lower)
+                    : bound.get(0);
+            if (upper == null) {
+                break;
+            }
+            long from = lower;
+            long to = upper;
             tx.executeWithoutResult(status -> jdbc.update("""
                     UPDATE migration_item SET missing_streak = CASE WHEN last_seen_run = ? THEN 0 ELSE missing_streak + 1 END
                      WHERE job_id = ? AND id > ? AND id <= ? AND status IN ('COMPLETED', 'SKIPPED', 'DEAD_LETTER')
                        AND (last_seen_run IS DISTINCT FROM ? OR missing_streak <> 0)
-                    """, runId, jobId, lower, to, runId));
+                    """, runId, jobId, from, to, runId));
+            if (bound.isEmpty()) {
+                break;
+            }
+            lower = upper;
         }
         // 원본에 다시 나타난 후보는 빠진다(집합 연산 한 번 — 후보 수만큼).
         tx.executeWithoutResult(status -> jdbc.update("""

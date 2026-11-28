@@ -30,6 +30,10 @@ public class MigrationItemIntake {
     private final MigrationJobRepository jobs;
     private final MigrationItemRepository items;
     private final JdbcTemplate jdbc;
+    private final com.platform.migrationservice.migration.ledger.MigrationIssueRecorder issues;
+
+    /** 델타: 원본에서 부모가 바뀐 문서 — 원장은 맞췄지만 위키의 위치는 아직 옮기지 못한다(이동 계약 대기). */
+    public static final String PAGE_MOVED = "DELTA_PAGE_MOVED_NOT_APPLIED";
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public MigrationItem insert(long jobId, MigrationItemEnqueueRequest req) {
@@ -133,6 +137,7 @@ public class MigrationItemIntake {
         String[] checksums = new String[n];
         String[] refs = new String[n];
         String[] parents = new String[n];
+        Integer[] orders = new Integer[n];
         for (int i = 0; i < n; i++) {
             DiscoveredItem item = batch.get(i);
             MigrationItem probe = MigrationItem.pending(jobId, item.externalObjectId(), item.sourceVersion(),
@@ -144,25 +149,81 @@ public class MigrationItemIntake {
             refs[i] = probe.getPayloadRef();
             parents[i] = item.parentExternalId() == null || item.parentExternalId().isBlank()
                     ? null : truncate(item.parentExternalId(), 512);
+            orders[i] = item.siblingOrder();
         }
         Integer touched = jdbc.execute((java.sql.Connection con) -> {
+            // 원본에서 부모가 바뀐 끝난 문서(이동) — 위키 import API에는 아직 이동 계약이 없어 위치를 옮기지 못한다.
+            // 원장의 부모는 맞춰 두고(루트로 옮긴 것도 NULL로) 보고서에 남긴다(Codex 72 #9).
+            List<Object[]> moved = new java.util.ArrayList<>();
+            try (var ps = con.prepareStatement("""
+                    SELECT m.id, m.external_object_id FROM migration_item m
+                      JOIN unnest(?::text[], ?::text[]) AS d(k, p) ON m.source_key = d.k
+                     WHERE m.job_id = ? AND m.status IN ('COMPLETED', 'SKIPPED', 'DEAD_LETTER')
+                       AND m.parent_external_id IS DISTINCT FROM d.p
+                    """)) {
+                ps.setArray(1, array(con, "text", keys));
+                ps.setArray(2, array(con, "text", parents));
+                ps.setLong(3, jobId);
+                try (var rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        moved.add(new Object[]{rs.getLong(1), rs.getString(2)});
+                    }
+                }
+            }
             int changed;
+            // 다시 돌릴 것: 본문 지문이 바뀌었거나 형제 순서가 바뀐 것(순서는 RESOLVE의 unchanged 경로가 resequence로
+            // 맞춘다). 부모·순서·위치(payload_ref — 바꿔 끼운 내보내기의 새 zip 좌표, #5)는 NULL까지 그대로 덮는다.
             try (var ps = con.prepareStatement("""
                     UPDATE migration_item m
-                       SET stage = 'EXTRACT', lane = 'META', status = 'PENDING', ready_at = 'epoch', retry_count = 0,
-                           dead_lettered_at = NULL, skip_reason = NULL, deferred_since = NULL,
-                           source_version = d.v, source_checksum = d.c, last_seen_run = ?, missing_streak = 0,
+                       SET stage = CASE WHEN m.source_checksum <> d.c OR (d.o IS NOT NULL
+                                             AND m.sibling_order IS DISTINCT FROM d.o) THEN 'EXTRACT' ELSE m.stage END,
+                           lane = CASE WHEN m.source_checksum <> d.c OR (d.o IS NOT NULL
+                                            AND m.sibling_order IS DISTINCT FROM d.o) THEN 'META' ELSE m.lane END,
+                           status = CASE WHEN m.source_checksum <> d.c OR (d.o IS NOT NULL
+                                             AND m.sibling_order IS DISTINCT FROM d.o) THEN 'PENDING' ELSE m.status END,
+                           ready_at = CASE WHEN m.source_checksum <> d.c OR (d.o IS NOT NULL
+                                             AND m.sibling_order IS DISTINCT FROM d.o) THEN 'epoch' ELSE m.ready_at END,
+                           retry_count = CASE WHEN m.source_checksum <> d.c OR (d.o IS NOT NULL
+                                             AND m.sibling_order IS DISTINCT FROM d.o) THEN 0 ELSE m.retry_count END,
+                           dead_lettered_at = CASE WHEN m.source_checksum <> d.c OR (d.o IS NOT NULL
+                                             AND m.sibling_order IS DISTINCT FROM d.o) THEN NULL ELSE m.dead_lettered_at END,
+                           skip_reason = CASE WHEN m.source_checksum <> d.c OR (d.o IS NOT NULL
+                                             AND m.sibling_order IS DISTINCT FROM d.o) THEN NULL ELSE m.skip_reason END,
+                           deferred_since = CASE WHEN m.source_checksum <> d.c OR (d.o IS NOT NULL
+                                             AND m.sibling_order IS DISTINCT FROM d.o) THEN NULL ELSE m.deferred_since END,
+                           source_version = d.v, source_checksum = d.c, payload_ref = d.r,
+                           parent_external_id = d.p, sibling_order = COALESCE(d.o, m.sibling_order),
+                           last_seen_run = ?, missing_streak = 0,
                            updated_at = now(), lock_version = m.lock_version + 1
-                      FROM unnest(?::text[], ?::text[], ?::text[]) AS d(k, v, c)
-                     WHERE m.job_id = ? AND m.source_key = d.k AND m.source_checksum <> d.c
+                      FROM unnest(?::text[], ?::text[], ?::text[], ?::text[], ?::text[], ?::int[]) AS d(k, v, c, r, p, o)
+                     WHERE m.job_id = ? AND m.source_key = d.k
                        AND m.status IN ('COMPLETED', 'SKIPPED', 'DEAD_LETTER')
+                       AND (m.source_checksum <> d.c
+                            OR (d.o IS NOT NULL AND m.sibling_order IS DISTINCT FROM d.o)
+                            OR m.parent_external_id IS DISTINCT FROM d.p
+                            OR m.payload_ref IS DISTINCT FROM d.r)
+                    RETURNING m.status = 'PENDING'
                     """)) {
                 ps.setLong(1, runId);
                 ps.setArray(2, array(con, "text", keys));
                 ps.setArray(3, array(con, "text", versions));
                 ps.setArray(4, array(con, "text", checksums));
-                ps.setLong(5, jobId);
-                changed = ps.executeUpdate();
+                ps.setArray(5, array(con, "text", refs));
+                ps.setArray(6, array(con, "text", parents));
+                ps.setArray(7, array(con, "int", orders));
+                ps.setLong(8, jobId);
+                changed = 0;
+                try (var rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        if (rs.getBoolean(1)) {
+                            changed++;
+                        }
+                    }
+                }
+            }
+            for (Object[] row : moved) {
+                issues.record(jobId, (Long) row[0], com.platform.migrationservice.migration.model.MigrationIssueSeverity.WARNING,
+                        PAGE_MOVED, "page:" + row[1]);
             }
             int inserted;
             try (var ps = con.prepareStatement("""

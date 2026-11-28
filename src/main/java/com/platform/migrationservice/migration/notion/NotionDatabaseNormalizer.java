@@ -60,6 +60,12 @@ public final class NotionDatabaseNormalizer {
                 content.add(heading);
             }
             content.add(table(source, values, counter));
+            if (source.path("capped").asBoolean(false)) {
+                ObjectNode note = node("paragraph", counter);
+                note.putArray("content").add(text("표에는 앞 " + source.path("rows").size()
+                        + "행만 담았습니다 — 나머지 행은 이 문서의 하위 문서로 옮겨졌습니다.", counter));
+                content.add(note);
+            }
             if (source.path("truncated").asBoolean(false)) {
                 issues.add(new MigrationNormalizationIssue(MigrationIssueSeverity.WARNING,
                         "NOTION_DATA_SOURCE_TRUNCATED", "/sources/" + source.path("id").asText()));

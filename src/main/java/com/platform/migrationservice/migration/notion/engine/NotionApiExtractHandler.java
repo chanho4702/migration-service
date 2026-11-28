@@ -55,6 +55,16 @@ public class NotionApiExtractHandler implements MigrationStageHandler {
     private final NotionApiClients clients;
     private final MigrationJobRepository jobs;
 
+    /**
+     * 데이터베이스 문서의 표에 담는 행 상한(data source마다)과 행 JSON 바이트 상한(Codex 72 #4). 행 전체 응답을
+     * 한 스냅샷에 모으면 힙이 행 수에 비례한다(노션 1만 행 × 수십 KB). 표는 목차일 뿐 — 행 하나하나는 발견이 이미
+     * 하위 문서로 옮기므로, 상한을 넘으면 표만 자르고 경고 이슈와 안내 문단을 남긴다.
+     */
+    @org.springframework.beans.factory.annotation.Value("${platform.migration.notion.database-table-rows:2000}")
+    int tableRows = 2000;
+    @org.springframework.beans.factory.annotation.Value("${platform.migration.notion.database-table-bytes:8388608}")
+    long tableBytes = 8L * 1024 * 1024;
+
     @Override
     public MigrationProvider provider() {
         return MigrationProvider.NOTION;
@@ -150,16 +160,34 @@ public class NotionApiExtractHandler implements MigrationStageHandler {
             source.set("schema", reader.schema(sourceId));
             ArrayNode rows = source.putArray("rows");
             boolean truncated = false;
+            boolean capped = false;
+            long bytes = 0;
             String cursor = null;
             do {
                 NotionDataSourceReader.RowPage page = reader.rows(sourceId, cursor);
-                page.rows().forEach(rows::add);
+                for (JsonNode row : page.rows()) {
+                    // 표가 쓰는 것(id·properties)만 남긴다 — 아이콘·표지·작성자·부모 등은 행 문서 쪽에서 옮긴다
+                    ObjectNode slim = support.object();
+                    slim.set("id", row.path("id"));
+                    slim.set("properties", row.path("properties"));
+                    long size = slim.toString().length();
+                    if (rows.size() >= tableRows || bytes + size > tableBytes) {
+                        capped = true;
+                        break;
+                    }
+                    rows.add(slim);
+                    bytes += size;
+                }
                 truncated |= page.truncated();
-                cursor = page.nextCursor();
+                cursor = capped ? null : page.nextCursor();
             } while (cursor != null);
             source.put("truncated", truncated);
+            source.put("capped", capped);
             if (truncated) {
                 issues.add(MigrationStageIssue.warning(NotionIssues.DATA_SOURCE_TRUNCATED, "data_source:" + sourceId));
+            }
+            if (capped) {
+                issues.add(MigrationStageIssue.warning(NotionIssues.DATABASE_TABLE_CAPPED, "data_source:" + sourceId));
             }
         }
         support.writeJson(work, MigrationPayloadKind.SNAPSHOT, payload);
