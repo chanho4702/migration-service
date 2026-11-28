@@ -45,7 +45,13 @@ import java.util.stream.Stream;
  * <h2>원본 지문</h2>
  * 마운트 zip은 크기 + 수정 시각 + 앞 64KB sha256, 풀린 디렉터리는 entities.xml의 같은 값, S3는 ETag(+크기).
  * 색인 작업 디렉터리는 지문마다 따로다(스테이징 {@code archive/{jobId}/{지문16}}) — 같은 경로에 다른 백업을 갈아 끼우면
- * 새 디렉터리에 새 색인을 만든다. 델타 시작 때 {@link #invalidate}를 불러야 열린 옛 세션을 버리고 지문을 다시 잰다(리뷰 72 #5).
+ * 새 디렉터리에 새 색인을 만든다.
+ *
+ * <h2>델타가 열린 옛 세션을 쓰지 않게(리뷰 72 #5)</h2>
+ * 세션을 열 때 그 잡의 실행 세대({@code max(migration_run.id)})를 적어 두고, {@link #lease}마다 다시 읽는다(V7
+ * {@code idx_migration_run_job} 인덱스 조회 한 번). 델타 시작은 실행 행을 새로 넣으므로 세대가 오르면 그 노드의 캐시를
+ * 버리고 다시 연다(지문을 다시 잰다) — DB만 보므로 <b>모든 노드</b>가 신호 없이 함께 무효화한다(노션 세션과 같은 방식).
+ * 빌린 사람이 있는 옛 세션은 반납 때 닫힌다. {@link #invalidate}는 같은 일을 이 노드에서 즉시 하는 수동 경로다.
  */
 @Component
 @Slf4j
@@ -60,6 +66,8 @@ public class ConfluenceArchiveSessions {
     private final ZoneId serverZone;
     private final int maxSessions;
     private final Duration idle;
+    /** 실행 세대 조회(null이면 세대 검사 없음 — 단위 테스트). */
+    private final org.springframework.jdbc.core.JdbcTemplate jdbc;
     private final ArchiveLimits limits = ArchiveLimits.defaults();
     /** 접근 순서 — 정리 때 가장 오래 안 쓴 것부터 본다. */
     private final Map<Long, Entry> sessions = new LinkedHashMap<>(16, 0.75f, true);
@@ -68,16 +76,35 @@ public class ConfluenceArchiveSessions {
     private static final class Entry {
         final ConfluenceArchiveReader reader;
         final String fingerprint;
+        final long generation;
         int refs;
         boolean retired;
         long lastUsed = System.nanoTime();
 
-        Entry(ConfluenceArchiveReader reader, String fingerprint) {
+        Entry(ConfluenceArchiveReader reader, String fingerprint, long generation) {
             this.reader = reader;
             this.fingerprint = fingerprint;
+            this.generation = generation;
         }
     }
 
+    @org.springframework.beans.factory.annotation.Autowired
+    public ConfluenceArchiveSessions(MigrationSourcePaths paths, StagingVolume staging, S3RangeReaderFactory s3,
+                                     ObjectMapper objectMapper, org.springframework.jdbc.core.JdbcTemplate jdbc,
+                                     @Value("${platform.migration.confluence-archive.server-time-zone:UTC}") String zone,
+                                     @Value("${platform.migration.confluence-archive.sessions:4}") int maxSessions,
+                                     @Value("${platform.migration.confluence-archive.session-idle:PT30M}") Duration idle) {
+        this.paths = paths;
+        this.staging = staging;
+        this.s3 = s3;
+        this.objectMapper = objectMapper;
+        this.jdbc = jdbc;
+        this.serverZone = ZoneId.of(zone == null || zone.isBlank() ? "UTC" : zone);
+        this.maxSessions = Math.max(1, maxSessions);
+        this.idle = idle;
+    }
+
+    /** DB 없이(실행 세대 검사 없음) — 단위 테스트용. */
     public ConfluenceArchiveSessions(MigrationSourcePaths paths, StagingVolume staging, S3RangeReaderFactory s3,
                                      ObjectMapper objectMapper,
                                      @Value("${platform.migration.confluence-archive.server-time-zone:UTC}") String zone,
@@ -87,9 +114,20 @@ public class ConfluenceArchiveSessions {
         this.staging = staging;
         this.s3 = s3;
         this.objectMapper = objectMapper;
+        this.jdbc = null;
         this.serverZone = ZoneId.of(zone == null || zone.isBlank() ? "UTC" : zone);
         this.maxSessions = Math.max(1, maxSessions);
         this.idle = idle;
+    }
+
+    /** 잡의 실행 세대 — 델타 시작이 실행 행을 넣으면 오른다. */
+    private long generation(long jobId) {
+        if (jdbc == null) {
+            return 0;
+        }
+        Long g = jdbc.queryForObject("SELECT coalesce(max(id), 0) FROM migration_run WHERE job_id = ?", Long.class,
+                jobId);
+        return g == null ? 0 : g;
     }
 
     /** 빌린 리더. 다 쓰면 반드시 닫는다(try-with-resources). 두 번 닫아도 된다. */
@@ -138,15 +176,26 @@ public class ConfluenceArchiveSessions {
      * 잡의 리더를 빌린다. 없으면 연다(첫 오픈은 색인 생성 — 큰 아카이브면 수 분). 실패는 단계 예외로 옮긴다.
      */
     public Lease lease(long jobId, MigrationSource source) {
+        long generation = generation(jobId);
+        Entry stale = null;
         synchronized (sessions) {
             evict();
             Entry existing = sessions.get(jobId);
-            if (existing != null) {
+            if (existing != null && existing.generation >= generation) {
                 existing.refs++;
                 existing.lastUsed = System.nanoTime();
                 return new Lease(jobId, existing);
             }
+            if (existing != null) {
+                // 델타가 시작됐다(실행 세대 증가) — 옛 세션을 은퇴시키고 지문을 다시 재서 연다
+                sessions.remove(jobId);
+                existing.retired = true;
+                if (existing.refs == 0) {
+                    stale = existing;
+                }
+            }
         }
+        closeQuietly(stale);
         Location location = locationOf(source);
         String fingerprint = fingerprint(location, source);
         ConfluenceArchiveReader opened = open(jobId, location, fingerprint, source);
@@ -156,10 +205,10 @@ public class ConfluenceArchiveSessions {
             Entry raced = sessions.get(jobId);
             if (raced != null) {
                 raced.refs++;
-                toClose.add(new Entry(opened, fingerprint));
+                toClose.add(new Entry(opened, fingerprint, generation));
                 lease = new Lease(jobId, raced);
             } else {
-                Entry entry = new Entry(opened, fingerprint);
+                Entry entry = new Entry(opened, fingerprint, generation);
                 entry.refs = 1;
                 sessions.put(jobId, entry);
                 lease = new Lease(jobId, entry);

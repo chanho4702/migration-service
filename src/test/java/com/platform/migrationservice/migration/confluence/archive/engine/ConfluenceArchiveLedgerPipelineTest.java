@@ -363,6 +363,36 @@ class ConfluenceArchiveLedgerPipelineTest extends WikiImportTestSupport {
         assertThat(jobs.findById(job.getId()).orElseThrow().getStatus()).isEqualTo(MigrationJobStatus.COMPLETED);
     }
 
+    @Test
+    void 델타_실행이_시작되면_모든_노드의_열린_세션이_다음_대여에서_새_원본으로_다시_열린다() throws Exception {
+        SyntheticConfluenceArchive.Options o = options();
+        o.pages = 2;
+        o.commentEvery = 0;
+        Path zip = dir.resolve("space.zip");
+        SyntheticConfluenceArchive.write(zip, o);
+        MigrationJob job = archiveJob("gen.example.com", relative(zip));
+        MigrationSource source = sources.findById(job.getId()).orElseThrow();
+        String before;
+        try (ConfluenceArchiveSessions.Lease lease = sessions.lease(job.getId(), source)) {
+            before = lease.fingerprint();
+        }
+        // 같은 경로에 다른 백업 — 세대가 그대로면 캐시된 세션을 그대로 쓴다(원본을 다시 재지 않는다)
+        Files.move(zip, dir.resolve("old.zip"));
+        o.attachmentBytes = 99;
+        SyntheticConfluenceArchive.write(zip, o);
+        try (ConfluenceArchiveSessions.Lease lease = sessions.lease(job.getId(), source)) {
+            assertThat(lease.fingerprint()).isEqualTo(before);
+        }
+        // 델타 시작(실행 행 추가) → 다음 대여가 지문을 다시 재서 새 원본으로 연다
+        jdbc.update("INSERT INTO migration_run (job_id, type, status, started_at) VALUES (?, 'DELTA', 'RUNNING', now())",
+                job.getId());
+        try (ConfluenceArchiveSessions.Lease lease = sessions.lease(job.getId(), source)) {
+            assertThat(lease.fingerprint()).isNotEqualTo(before).isEqualTo(sessions.fingerprint(source));
+            var bundle = lease.reader().assemble(Long.toString(pageId(1)), 0, false);
+            assertThat(bundle.attachments().get(0).fileSize()).isEqualTo(99);
+        }
+    }
+
     private long target(String instance, long sourcePageId) {
         return mappings.findBySourceKey(MigrationObjectMapping.sourceKeyFor(MigrationProvider.CONFLUENCE_DC, instance,
                         Long.toString(sourcePageId)))
