@@ -214,6 +214,46 @@ class ConfluenceDcDeltaTest extends WikiImportTestSupport {
                 .isEqualTo(1);
     }
 
+    @Test
+    void 원본에서_옮긴_문서는_델타가_위키에서도_옮기고_부모가_먼저이며_못_옮기면_경고만_남긴다() {
+        MigrationJob job = full("REPORT");
+        long moved = pageOf("생성 문서 60");
+        long toRoot = pageOf("생성 문서 61");
+        long underNew = pageOf("생성 문서 62");
+        long blocked = pageOf("생성 문서 63");
+        long reordered = pageOf("생성 문서 64");
+        int revisions = wiki.page(moved).revisions.size();
+
+        dc.movePage("1000060", "1000020");
+        dc.movePage("1000061", null);
+        // 델타에서 새로 생긴 문서 아래로 — 새 부모가 먼저 만들어져야 옮길 수 있다
+        dc.putPage("1000500", "새 부모", null, "<p>새</p>", 1, List.of(), List.of(), FakeConfluenceDcServer.FakeRestrictions.none());
+        dc.movePage("1000062", "1000500");
+        // 옮길 대상 부모를 사람이 위키에서 휴지통에 넣었다 — 이동은 경고로만
+        dc.movePage("1000063", "1000030");
+        wiki.page(pageOf("생성 문서 30")).trashed = true;
+        deltaRun(job);
+
+        assertThat(wiki.page(moved).parentId).isEqualTo(pageOf("생성 문서 20"));
+        assertThat(wiki.page(moved).revisions).hasSize(revisions);
+        assertThat(wiki.page(toRoot).parentId).isNull();
+        long newParent = pageOf("새 부모");
+        assertThat(wiki.page(underNew).parentId).isEqualTo(newParent);
+        assertThat(wiki.page(blocked).parentId).isEqualTo(pageOf("생성 문서 50"));
+        assertThat(wiki.page(reordered).parentId).isEqualTo(pageOf("생성 문서 50"));
+        // 이동 요청은 옮긴 세 문서뿐(순서가 그대로인 형제는 옮기지 않는다)
+        assertThat(wiki.moves).extracting(move -> move[0]).containsExactlyInAnyOrder(moved, toRoot, underNew);
+        assertThat(jdbc.queryForList("SELECT source_path FROM migration_issue WHERE job_id = ? AND code = ?",
+                String.class, job.getId(), com.platform.migrationservice.migration.delta.PageMoves.NOT_APPLIED))
+                .containsExactly("page:1000063");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM migration_item WHERE job_id = ? AND move_pending",
+                Long.class, job.getId())).isZero();
+    }
+
+    private long pageOf(String title) {
+        return wiki.pages().stream().filter(p -> p.title.equals(title) && !p.trashed).findFirst().orElseThrow().id;
+    }
+
     private MigrationJob full(String propagateDeletes) {
         MigrationJob job = MigrationJob.create(MigrationProvider.CONFLUENCE_DC, "127.0.0.1", spaceId, ADMIN,
                 MigrationJobMode.IMPORT);
@@ -229,7 +269,9 @@ class ConfluenceDcDeltaTest extends WikiImportTestSupport {
 
     private void deltaRun(MigrationJob job) {
         delta.startDelta(ADMIN, job.getId(), NOW, true);
-        worker.drain(job.getId(), 10_000, () -> NOW);
-        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus()).isEqualTo(MigrationJobStatus.COMPLETED);
+        // 부모 대기(DEFERRED)는 ready_at을 미룬다 — 시계를 흘려 다시 집히게 한다(옮긴 문서가 새 부모를 기다린다)
+        java.util.concurrent.atomic.AtomicLong tick = new java.util.concurrent.atomic.AtomicLong();
+        worker.drain(job.getId(), 10_000, () -> NOW.plusSeconds(60 * tick.incrementAndGet()));
+        assertThat(jobs.findById(job.getId()).orElseThrow().getStatus()).isIn(MigrationJobStatus.COMPLETED, MigrationJobStatus.COMPLETED_WITH_WARNINGS);
     }
 }

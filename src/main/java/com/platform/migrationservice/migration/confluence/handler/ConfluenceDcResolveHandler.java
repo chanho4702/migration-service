@@ -77,6 +77,7 @@ public class ConfluenceDcResolveHandler implements MigrationStageHandler {
     private final ObjectMapper objectMapper;
     private final com.platform.migrationservice.migration.blob.BlobLedger blobs;
     private final com.platform.migrationservice.migration.worker.MigrationParentWait parentWait;
+    private final com.platform.migrationservice.migration.delta.PageMoves moves;
 
     @Override
     public MigrationProvider provider() {
@@ -121,7 +122,8 @@ public class ConfluenceDcResolveHandler implements MigrationStageHandler {
             // 원본도 그대로고 대상 문서도 살아 있다. 손대지 않는 것이 정답이다 — 다시 쓰면 아무것도
             // 안 바뀐 리비전이 쌓이고 "수정됨" 알림 대상이 늘어난다. 다만 형제 순서는 본문과 무관하게
             // 바뀔 수 있어(checksum은 id+버전이다) 순번만 따로 맞춘다.
-            pageWriter.resequence(actorId, existingPageId, work.siblingOrder());
+            // 델타가 원본의 이동을 표시했으면 위키에서도 옮긴다(Codex 72 #9) — 아니면 순번만.
+            placeMoved(work, existingPageId, snapshot, issues);
             if (blobs.hasOpen(work.jobId(), work.itemId())) {
                 // 첨부 재시도(blobs/retry) — 문서는 그대로 두고(새 리비전 없음) 남은 첨부만 올려 본문 참조를 고친다.
                 MigrationLinkResolver.Context retryContext = new MigrationLinkResolver.Context(work.provider(),
@@ -155,6 +157,9 @@ public class ConfluenceDcResolveHandler implements MigrationStageHandler {
                     pageWriter.update(actorId, existingPageId, page, note);
             pageId = result.pageId();
             issues.addAll(result.issues());
+            if (moves.pending(work)) {
+                placeMoved(work, existingPageId, snapshot, issues);
+            }
         } else {
             ImportedPageWriter.ImportResult result = pageWriter.create(actorId, page);
             pageId = result.pageId();
@@ -310,6 +315,33 @@ public class ConfluenceDcResolveHandler implements MigrationStageHandler {
             return null;
         }
         return parentPageId.get();
+    }
+
+    /**
+     * 원본의 지금 부모(조상 목록의 마지막) 아래로 — 표시가 없으면 순번만. 부모가 같은 잡에서 아직 처리 중이면 부모 대기가
+     * DEFERRED로 기다리게 해 부모가 먼저 옮겨진다. 블로그 글은 트리 밖이라 순번만.
+     */
+    private void placeMoved(MigrationStageWork work, long pageId, JsonNode snapshot,
+                            List<MigrationStageIssue> issues) {
+        if (pageTypeOf(snapshot) == WikiImportApi.ImportedPageType.BLOG || !moves.pending(work)) {
+            pageWriter.resequence(work.requestedBy(), pageId, work.siblingOrder());
+            return;
+        }
+        JsonNode ancestors = snapshot.path("ancestors");
+        String parentExternalId = ancestors.isArray() && !ancestors.isEmpty()
+                ? ancestors.get(ancestors.size() - 1).path("id").asText("") : "";
+        if (parentExternalId.isBlank()) {
+            moves.place(work, pageId, null, true, pageWriter, issues);
+            return;
+        }
+        Optional<Long> parentPageId = mappings.findBySourceKey(MigrationObjectMapping.sourceKeyFor(
+                        work.provider(), work.sourceInstanceId(), parentExternalId))
+                .map(MigrationObjectMapping::getTargetPageId)
+                .filter(id -> id != null && existence.exists(work.requestedBy(), id));
+        if (parentPageId.isEmpty()) {
+            parentWait.awaitParent(work, parentExternalId);
+        }
+        moves.place(work, pageId, parentPageId.orElse(null), parentPageId.isPresent(), pageWriter, issues);
     }
 
     /** 원본 시각을 못 읽으면 지금으로 둔다 — 시각 하나 때문에 문서를 통째로 못 옮기게 하지 않는다. */

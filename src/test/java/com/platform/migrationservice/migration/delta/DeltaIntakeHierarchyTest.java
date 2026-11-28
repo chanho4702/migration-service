@@ -39,7 +39,7 @@ class DeltaIntakeHierarchyTest extends WikiImportTestSupport {
     }
 
     @Test
-    void 순서가_바뀐_문서는_다시_돌고_부모가_바뀐_문서는_원장_부모를_NULL까지_맞추고_보고한다() {
+    void 순서나_부모가_바뀐_문서는_다시_돌고_부모가_바뀐_것만_이동_표시를_켠다() {
         MigrationJob job = jobWith(List.of(
                 item("a", null, 0), item("b", "a", 0), item("c", "a", 1), item("d", "a", 2)));
 
@@ -47,20 +47,22 @@ class DeltaIntakeHierarchyTest extends WikiImportTestSupport {
         int touched = intake.upsertDelta(job.getId(), 7L, List.of(
                 item("a", null, 0), item("b", "a", 0), item("c", "a", 5), item("d", null, 2)));
 
-        assertThat(touched).isEqualTo(1);
+        assertThat(touched).isEqualTo(2);
         Map<String, Map<String, Object>> rows = new java.util.HashMap<>();
-        jdbc.queryForList("SELECT external_object_id, status, parent_external_id, sibling_order, last_seen_run "
+        jdbc.queryForList("SELECT external_object_id, status, parent_external_id, sibling_order, last_seen_run, "
+                + "move_pending "
                 + "FROM migration_item WHERE job_id = ?", job.getId())
                 .forEach(row -> rows.put((String) row.get("external_object_id"), row));
         assertThat(rows.get("b").get("status")).isEqualTo("COMPLETED");
         assertThat(rows.get("c").get("status")).isEqualTo("PENDING");
         assertThat(rows.get("c").get("sibling_order")).isEqualTo(5);
-        assertThat(rows.get("d").get("status")).isEqualTo("COMPLETED");
+        assertThat(rows.get("c").get("move_pending")).isEqualTo(false);
+        assertThat(rows.get("d").get("status")).isEqualTo("PENDING");
         assertThat(rows.get("d").get("parent_external_id")).isNull();
+        assertThat(rows.get("d").get("move_pending")).isEqualTo(true);
+        assertThat(rows.get("b").get("move_pending")).isEqualTo(false);
         assertThat(rows.values()).allSatisfy(row -> assertThat(((Number) row.get("last_seen_run")).longValue())
                 .isEqualTo(7L));
-        assertThat(jdbc.queryForList("SELECT code FROM migration_issue WHERE job_id = ?", String.class, job.getId()))
-                .containsExactly(MigrationItemIntake.PAGE_MOVED);
     }
 
     @Test

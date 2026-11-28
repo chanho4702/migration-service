@@ -170,6 +170,13 @@ public class FakeConfluenceDcServer {
                 row.attachments(), row.restrictions(), row.type(), row.comments(), row.history()));
     }
 
+    /** 원본에서 문서를 옮겼다(버전은 그대로 — 컨플루언스 이동은 본문 버전을 올리지 않는다). null이면 스페이스 루트. */
+    public void movePage(String id, String parentId) {
+        PageRow row = rows.get(id);
+        rows.put(id, new PageRow(id, row.title(), parentId, row.storage(), row.version(), row.labels(),
+                row.attachments(), row.restrictions(), row.type(), row.comments(), row.history()));
+    }
+
     /** 블로그 글 — 트리 밖에 살고 목록 API에서 type=blogpost로만 걸린다(M3 §5.1). */
     public void putBlogPost(String id, String title, String storage, int version) {
         rows.put(id, new PageRow(id, title, null, storage, version, List.of(), List.of(),

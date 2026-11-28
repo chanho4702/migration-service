@@ -220,12 +220,14 @@ public class NotionStageHandlers {
         final NotionAttachments attachments;
         final MigrationAttachmentImporter attachmentImporter;
         final MigrationLinkRewriter linkRewriter;
+        final com.platform.migrationservice.migration.delta.PageMoves moves;
 
         ResolveDependencies(NotionStageSupport support, DocumentIrMarkdownWriter markdownWriter,
                             ImportedPageWriter pageWriter, MigrationObjectMappingWriter objectMappings,
                             MigrationObjectMappingRepository mappings, MigrationItemRepository items,
                             MigrationParentWait parentWait, WikiImportApi wiki, NotionAttachments attachments,
-                            MigrationAttachmentImporter attachmentImporter, MigrationLinkRewriter linkRewriter) {
+                            MigrationAttachmentImporter attachmentImporter, MigrationLinkRewriter linkRewriter,
+                            com.platform.migrationservice.migration.delta.PageMoves moves) {
             this.support = support;
             this.markdownWriter = markdownWriter;
             this.pageWriter = pageWriter;
@@ -237,6 +239,7 @@ public class NotionStageHandlers {
             this.attachments = attachments;
             this.attachmentImporter = attachmentImporter;
             this.linkRewriter = linkRewriter;
+            this.moves = moves;
         }
     }
 
@@ -295,7 +298,7 @@ public class NotionStageHandlers {
                     .filter(pageId -> pageId != null && deps.wiki.getPage(actorId, pageId).isPresent())
                     .orElse(null);
             if (existingPageId != null && work.sourceChecksum().equals(existing.orElseThrow().getSourceChecksum())) {
-                deps.pageWriter.resequence(actorId, existingPageId, work.siblingOrder());
+                placeMoved(work, existingPageId, issues);
                 if (deps.support.blobs().ledger().hasOpen(work.jobId(), work.itemId())) {
                     // 첨부 재시도(blobs/retry, BE1 계약) — 문서는 다시 쓰지 않고(새 리비전 없음) 남은 첨부만 올려 본문
                     // 참조를 고친다. 열린 blob을 SKIPPED로 닫으면 재시도한 첨부가 조용히 사라진다.
@@ -321,6 +324,9 @@ public class NotionStageHandlers {
                         provider == MigrationProvider.NOTION ? "노션 API 재이관" : "노션 내보내기 재이관");
                 pageId = result.pageId();
                 issues.addAll(result.issues());
+                if (deps.moves.pending(work)) {
+                    placeMoved(work, existingPageId, issues);
+                }
             } else {
                 ImportedPageWriter.ImportResult result = deps.pageWriter.create(actorId, page);
                 pageId = result.pageId();
@@ -339,6 +345,37 @@ public class NotionStageHandlers {
          * 없으면 object map(다른 잡·델타가 옮긴 부모), 그래도 없으면 부모가 아직 처리 중일 때만 기다린다. 데드레터·잡 밖·
          * 대기 상한이면 루트에 두고 경고한다(문서를 버리지 않는다).
          */
+        /**
+         * 델타가 원본의 이동을 표시했으면 원본의 지금 부모 아래로 옮긴다(Codex 72 #9) — 아니면 순번만. 부모 항목이 아직
+         * 처리 중이면 부모 대기가 먼저 걸려 부모가 먼저 옮겨진다.
+         */
+        private void placeMoved(MigrationStageWork work, long pageId, List<MigrationStageIssue> issues) {
+            if (!deps.moves.pending(work)) {
+                deps.pageWriter.resequence(work.requestedBy(), pageId, work.siblingOrder());
+                return;
+            }
+            String parentExternalId = deps.items.findByJobIdAndSourceKey(work.jobId(),
+                            MigrationItem.sourceKeyFor(work.externalObjectId()))
+                    .map(MigrationItem::getParentExternalId)
+                    .orElse(null);
+            if (parentExternalId == null || parentExternalId.isBlank()) {
+                deps.moves.place(work, pageId, null, true, deps.pageWriter, issues);
+                return;
+            }
+            long actorId = work.requestedBy();
+            Optional<Long> parent = deps.items.findByJobIdAndSourceKey(work.jobId(),
+                            MigrationItem.sourceKeyFor(parentExternalId))
+                    .map(MigrationItem::getTargetPageId)
+                    .or(() -> deps.mappings.findBySourceKey(MigrationObjectMapping.sourceKeyFor(MAPPING_PROVIDER,
+                                    work.sourceInstanceId(), parentExternalId))
+                            .map(MigrationObjectMapping::getTargetPageId))
+                    .filter(id -> deps.wiki.getPage(actorId, id).isPresent());
+            if (parent.isEmpty()) {
+                deps.parentWait.awaitParent(work, parentExternalId);
+            }
+            deps.moves.place(work, pageId, parent.orElse(null), parent.isPresent(), deps.pageWriter, issues);
+        }
+
         private Long parent(MigrationStageWork work, List<MigrationStageIssue> issues) {
             String parentExternalId = deps.items.findByJobIdAndSourceKey(work.jobId(),
                             MigrationItem.sourceKeyFor(work.externalObjectId()))

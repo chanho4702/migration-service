@@ -42,6 +42,16 @@ public interface WikiImportApi {
     void reorder(long actorId, long pageId, long sortOrder);
 
     /**
+     * 문서를 다른 부모(null이면 스페이스 루트) 아래로 옮긴다(델타가 원본의 이동을 반영, E-2.11
+     * {@code POST /pages/{id}/move} {parentId|null, position?, expectedVersion?}). {@code position}은 새 부모의 형제 목록
+     * (옮기는 문서 제외)에서 0부터의 자리, null이면 다른 부모일 때 맨 뒤. 리비전은 만들지 않는다(같은 자리면 UNCHANGED).
+     * 409(순환·버전 충돌)·404(문서·대상 부모 없음)·400(블로그 글)은 비재시도 실패다 — 호출부가 경고로 남긴다.
+     *
+     * @return 위키의 결과 outcome(MOVED / UNCHANGED)
+     */
+    String movePage(long actorId, long pageId, Long parentId, Integer position, Long expectedVersion);
+
+    /**
      * 스테이징해 둔 파일을 문서의 첨부로 올린다(스트리밍).
      *
      * 같은 이름·같은 checksum이면 위키가 {@code UNCHANGED}로 답하고 새 버전을 쌓지 않는다 —

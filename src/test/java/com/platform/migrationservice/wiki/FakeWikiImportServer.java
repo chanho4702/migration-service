@@ -91,6 +91,7 @@ public class FakeWikiImportServer {
         attachmentOrigins.clear();
         partLog.clear();
         rawUploads.set(0);
+        moves.clear();
         contentReplaces.set(0);
         rawFailStatus = 0;
         uploadMode = "proxy";
@@ -265,6 +266,12 @@ public class FakeWikiImportServer {
                 case "order" -> {
                     if (method.equals("PUT")) {
                         reorder(exchange, pageId);
+                        return;
+                    }
+                }
+                case "move" -> {
+                    if (method.equals("POST")) {
+                        move(exchange, pageId);
                         return;
                     }
                 }
@@ -458,6 +465,54 @@ public class FakeWikiImportServer {
         page.sortOrder = sortOrder;
         respond(exchange, 200, "{\"pageId\":" + pageId + ",\"sortOrder\":" + sortOrder
                 + ",\"changed\":" + changed + "}");
+    }
+
+    /** 이동 요청 기록(테스트가 순서·횟수를 본다). */
+    public final List<long[]> moves = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    /**
+     * {@code POST /pages/{id}/move} {parentId|null, position, expectedVersion?}. 대상 부모가 없거나 휴지통이면 404,
+     * 자기 자신·자손 아래로는 409(순환), expectedVersion이 다르면 409. 리비전은 만들지 않는다.
+     */
+    private void move(HttpExchange exchange, long pageId) throws IOException {
+        FakePage page = pages.get(pageId);
+        if (page == null || page.trashed) {
+            respondError(exchange, 404, "문서를 찾을 수 없습니다: " + pageId);
+            return;
+        }
+        JsonNode body = readJson(exchange);
+        Long parentId = body.path("parentId").isNull() || body.path("parentId").isMissingNode()
+                ? null : body.path("parentId").asLong();
+        Long position = body.hasNonNull("position") ? body.path("position").asLong() : null;
+        if (body.hasNonNull("expectedVersion") && body.path("expectedVersion").asLong() != page.version) {
+            respondError(exchange, 409, "다른 사용자가 먼저 수정했습니다");
+            return;
+        }
+        if (parentId != null) {
+            FakePage parent = pages.get(parentId);
+            if (parent == null || parent.trashed || parent.spaceId != page.spaceId) {
+                respondError(exchange, 404, "대상 부모 문서를 찾을 수 없습니다: " + parentId);
+                return;
+            }
+            for (FakePage cursor = parent; cursor != null;
+                 cursor = cursor.parentId == null ? null : pages.get(cursor.parentId)) {
+                if (cursor.id == pageId) {
+                    respondError(exchange, 409, "문서를 자기 하위로 옮길 수 없습니다");
+                    return;
+                }
+            }
+        }
+        boolean same = java.util.Objects.equals(page.parentId, parentId) && position == null;
+        if (!java.util.Objects.equals(page.parentId, parentId)) {
+            page.parentId = parentId;
+            page.sortOrder = position != null ? position : nextSortOrder(page.spaceId, parentId);
+        } else if (position != null) {
+            page.sortOrder = position;
+        }
+        moves.add(new long[]{pageId, parentId == null ? -1 : parentId, position == null ? -1 : position});
+        respond(exchange, 200, "{\"pageId\":" + pageId + ",\"parentId\":" + (parentId == null ? "null" : parentId)
+                + ",\"position\":0,\"sortOrder\":" + page.sortOrder + ",\"version\":" + page.version
+                + ",\"outcome\":\"" + (same ? "UNCHANGED" : "MOVED") + "\"}");
     }
 
     private void uploadAttachment(HttpExchange exchange, long pageId) throws IOException {

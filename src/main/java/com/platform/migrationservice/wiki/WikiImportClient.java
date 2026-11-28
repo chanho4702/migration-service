@@ -150,6 +150,28 @@ public class WikiImportClient implements WikiImportApi {
         send(jsonRequest("/pages/" + pageId + "/order", actorId, "PUT", body));
     }
 
+    @Override
+    public String movePage(long actorId, long pageId, Long parentId, Integer position, Long expectedVersion) {
+        ObjectNode body = json.createObjectNode();
+        if (parentId == null) {
+            body.putNull("parentId");
+        } else {
+            body.put("parentId", parentId);
+        }
+        if (position == null) {
+            body.putNull("position");
+        } else {
+            body.put("position", position);
+        }
+        if (expectedVersion == null) {
+            body.putNull("expectedVersion");
+        } else {
+            body.put("expectedVersion", expectedVersion);
+        }
+        return parse(send(jsonRequest("/pages/" + pageId + "/move", actorId, "POST", body)).body())
+                .path("outcome").asText("MOVED");
+    }
+
     /**
      * 파일을 multipart로 **스트리밍**해 올린다. 바이트를 다시 메모리에 담지 않는 이유는 상한이
      * 100MB이기 때문이다 — 한 번에 읽으면 워커가 파일 하나에 그만큼을 붙든다.
