@@ -79,6 +79,10 @@ platform:
     max-attachment-bytes: ${MIGRATION_MAX_ATTACHMENT_BYTES:53687091200}
     # 엔진이 스테이징에 쓰는 바이트 상한(기본 50GB). 넘거나 디스크 90%면 바이트 전송 claim을 멈춘다(S-32~S-34).
     staging-max-bytes: ${MIGRATION_STAGING_MAX_BYTES:53687091200}
+    # 상한 중 제어 산출물(manifest·IR·스냅샷·마크다운) 몫 — 첨부 스풀이 쓰지 못한다. 첨부가 상한까지 차도 진행 중 항목이
+    # 끝나 자리를 비울 수 있게(Codex 77). 비율과 최소값 중 큰 값(상한의 절반 이하).
+    staging-control-headroom-ratio: ${MIGRATION_STAGING_CONTROL_HEADROOM_RATIO:0.05}
+    staging-control-headroom-min-bytes: ${MIGRATION_STAGING_CONTROL_HEADROOM_MIN_BYTES:268435456}
     # 아카이브 원본 마운트 루트(읽기 전용). 사용자는 이 아래 상대경로로만 원본을 고른다.
     source-dir: ${MIGRATION_SOURCE_DIR:/data/migration-source}
     # 원본 자격증명 암호화 키(AES-256-GCM, 용도별 시크릿 — N5). "신,구" 쉼표 목록이면 회전.

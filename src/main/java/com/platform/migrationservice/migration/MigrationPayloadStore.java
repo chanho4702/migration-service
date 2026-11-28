@@ -202,7 +202,7 @@ public class MigrationPayloadStore {
         byte[] raw = body.getBytes(StandardCharsets.UTF_8);
         // 쓰기 전에 자리를 잡는다(72 #6) — gzip 결과의 상한(원문 + 헤더·블록 여유)만큼. 자리가 없으면 쓰지 않고 미룬다.
         long reserve = raw.length + raw.length / 1000 + 1024;
-        if (!staging.tryReserve(reserve)) {
+        if (!staging.tryReserveControl(reserve)) { // 제어 산출물은 첨부가 못 쓰는 머리 몫까지(Codex 77)
             throw MigrationStageException.throttled(STAGING_FULL, java.time.Duration.ofMinutes(1));
         }
         try {

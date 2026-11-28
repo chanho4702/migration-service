@@ -314,7 +314,7 @@ class BlobTransferPortTest extends WikiImportTestSupport {
     @Test
     void 스테이징은_쓰기_전에_자리를_잡고_상한을_넘는_예약은_거절한다() {
         var volume = new com.platform.migrationservice.migration.staging.StagingVolume(
-                staging.dir().toString(), 100, 1.0);
+                staging.dir().toString(), 100, 1.0, 0, 0); // 제어 몫 0 — 첨부 예약 규칙만 본다
         assertThat(volume.tryReserve(60)).isTrue();
         assertThat(volume.tryReserve(50)).as("추적 0 + 예약 60 + 50 > 100").isFalse();
         assertThat(volume.usage().usedBytes()).isEqualTo(60);
@@ -322,6 +322,23 @@ class BlobTransferPortTest extends WikiImportTestSupport {
         volume.track(30);
         assertThat(volume.tryReserve(70)).isTrue();
         assertThat(volume.tryReserve(1)).isFalse();
+    }
+
+    @Test
+    void 첨부가_머리_몫을_뺀_데까지_차도_제어_산출물은_머리_몫으로_쓰고_그_너머는_역압한다() {
+        var volume = new com.platform.migrationservice.migration.staging.StagingVolume(
+                staging.dir().toString(), 1000, 1.0, 0.1, 0); // 머리 몫 100
+        assertThat(volume.controlHeadroom()).isEqualTo(100);
+        assertThat(volume.tryReserve(900)).isTrue();
+        assertThat(volume.tryReserve(1)).as("첨부는 머리 몫에 들어가지 못한다").isFalse();
+        assertThat(volume.acceptsBytes()).as("첨부·새 항목 claim도 멈춘다").isFalse();
+        assertThat(volume.tryReserveControl(100)).as("제어 산출물은 머리 몫을 쓴다").isTrue();
+        assertThat(volume.tryReserveControl(1)).as("머리 몫까지 넘으면 역압").isFalse();
+        // 기본: 비율 5%와 최소 256MiB 중 큰 값, 상한의 절반 이하.
+        assertThat(new com.platform.migrationservice.migration.staging.StagingVolume(staging.dir().toString(),
+                10L << 30, 0.9).controlHeadroom()).isEqualTo(512L << 20);
+        assertThat(new com.platform.migrationservice.migration.staging.StagingVolume(staging.dir().toString(),
+                100L << 20, 0.9).controlHeadroom()).isEqualTo(50L << 20);
     }
 
     private void claim(long itemId, String token) {
