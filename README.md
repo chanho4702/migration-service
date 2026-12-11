@@ -1,3 +1,16 @@
+<div align="center">
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/chanho4702/chanho4702/main/assets/brand/workpage-wordmark-dark.svg"><img src="https://raw.githubusercontent.com/chanho4702/chanho4702/main/assets/brand/workpage-wordmark-light.svg" alt="WorkPage" height="56"></picture>
+
+**팀 문서·위키 — 컨플루언스·노션 이관 엔진**
+
+<a href="https://github.com/chanho4702"><img src="https://img.shields.io/badge/part_of-Work-8FAEFF?style=flat-square&labelColor=121826" alt="part of Work"></a>
+<img src="https://img.shields.io/badge/WorkPage-migration-4F63D8?style=flat-square&labelColor=121826" alt="WorkPage migration">
+
+</div>
+
+---
+
 # migration-service
 
 컨플루언스 설치형(Server/DC)·노션 원본을 읽어 우리 위키로 옮기는 이관 엔진. Spring Boot 4 ·
