@@ -19,6 +19,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 원본 Jira REST 호출. 지키는 것은 컨플루언스 DC 클라이언트와 같다.
@@ -36,6 +38,9 @@ public class JiraClient {
     /** 점검에 필요한 필드만 받는다. security가 있으면 보안 수준이 걸린 이슈다. */
     private static final String SCAN_FIELDS = "summary,status,issuetype,priority,resolution,assignee,reporter,security,"
             + "updated,attachment,comment,issuelinks,worklog";
+
+    /** 워커가 우리 쪽 속도 예산을 그 자리에서 기다리는 상한. 점유는 하트비트가 늘린다. */
+    private static final Duration BACKGROUND_WAIT = Duration.ofMinutes(5);
 
     private final ObjectMapper json;
     private final JiraImportProperties properties;
@@ -181,10 +186,24 @@ public class JiraClient {
 
     private JsonNode read(HttpResponse<InputStream> response) {
         byte[] bytes;
-        try (InputStream in = response.body()) {
+        InputStream in = response.body();
+        // 요청 제한 시간은 머리말까지만 잰다 — 본문이 멎거나 한 글자씩 흘러도 여기서 끊는다
+        CompletableFuture<Void> deadline = new CompletableFuture<Void>()
+                .orTimeout(properties.readTimeout().toMillis(), TimeUnit.MILLISECONDS);
+        deadline.whenComplete((done, late) -> {
+            if (late != null) {
+                close(in);
+            }
+        });
+        try (in) {
             bytes = in.readNBytes(JiraImportProperties.MAX_JSON_BYTES + 1);
         } catch (IOException e) {
             throw MigrationStageException.retryable(JiraCodes.UNAVAILABLE);
+        } finally {
+            deadline.complete(null);
+        }
+        if (deadline.isCompletedExceptionally()) {
+            throw MigrationStageException.retryable(JiraCodes.UNAVAILABLE); // 끊긴 자리까지만 읽힌 본문이다
         }
         if (bytes.length > JiraImportProperties.MAX_JSON_BYTES) {
             throw MigrationStageException.permanent(JiraCodes.RESPONSE_TOO_LARGE);
@@ -202,7 +221,11 @@ public class JiraClient {
 
     private HttpResponse<InputStream> send(JiraCredentials c, HttpRequest request) {
         String ref = c.sourceRef();
-        limiter.acquire(ref, properties.rateLimit(), JiraCodes.THROTTLED);
+        if (c.background()) {
+            limiter.acquireWithin(ref, properties.rateLimit(), JiraCodes.THROTTLED, BACKGROUND_WAIT);
+        } else {
+            limiter.acquire(ref, properties.rateLimit(), JiraCodes.THROTTLED);
+        }
         long started = System.nanoTime();
         HttpResponse<InputStream> response;
         try {
@@ -220,11 +243,7 @@ public class JiraClient {
             limiter.onSuccess(ref, properties.rateLimit(), Duration.ofNanos(System.nanoTime() - started));
             return response;
         }
-        try {
-            response.body().close();
-        } catch (IOException ignored) {
-            // 버리는 본문이다
-        }
+        close(response.body());
         if (status == 429 || status == 503) {
             Duration wait = RetryAfter.parse(response.headers().firstValue("Retry-After"), Instant.now());
             throw MigrationStageException.throttled(JiraCodes.THROTTLED,
@@ -238,6 +257,14 @@ public class JiraClient {
                 : status == 403 ? JiraCodes.FORBIDDEN
                 : status == 404 ? JiraCodes.NOT_FOUND
                 : JiraCodes.BAD_REQUEST);
+    }
+
+    private static void close(InputStream body) {
+        try {
+            body.close();
+        } catch (IOException ignored) {
+            // 버리는 본문이다
+        }
     }
 
     static String text(JsonNode node, String field) {

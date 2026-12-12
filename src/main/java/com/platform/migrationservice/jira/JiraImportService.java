@@ -43,12 +43,14 @@ import org.springframework.stereotype.Service;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -103,11 +105,8 @@ public class JiraImportService {
         JiraImportStore.Options defaults = new JiraImportStore.Options(true, true, true, true, false, false);
         String name = blank(request.name()) == null ? project.name() + " 가져오기" : request.name().trim();
         long id = store.create(name.length() > 200 ? name.substring(0, 200) : name, credentials,
-                cipher.encrypt(credentials.token()), project.key(), project.id(), project.name(),
+                cipher.encrypt(credentials.token()), project.key(), project.id(), project.name(), target,
                 request.options() == null ? defaults : request.options().over(defaults), userId);
-        if (target != null) {
-            store.setTarget(id, target);
-        }
         return response(job(id));
     }
 
@@ -142,14 +141,14 @@ public class JiraImportService {
         if (!project.id().equals(job.sourceProjectId())) {
             throw new ConflictException("원본 프로젝트가 처음과 다릅니다 — 새 작업을 만드세요");
         }
-        store.setCredentials(id, credentials.email(), cipher.encrypt(credentials.token()));
+        requireChanged(store.setCredentials(id, credentials.email(), cipher.encrypt(credentials.token())));
         return response(job(id));
     }
 
     public JiraJobResponse setOptions(long userId, long id, JiraOptions request) {
         JiraImportStore.Job job = adminJob(userId, id);
         requireIdle(job);
-        store.setOptions(id, request.over(job.options()));
+        requireChanged(store.setOptions(id, request.over(job.options())));
         return response(job(id));
     }
 
@@ -172,7 +171,7 @@ public class JiraImportService {
             throw new ConflictException("이미 가져온 작업의 대상 프로젝트는 바꿀 수 없습니다 — 새 작업을 만드세요");
         }
         AlmImportClient.ProjectInfo target = target(projectId);
-        store.setTarget(id, target);
+        requireChanged(store.setTarget(job, target));
         matchExact(id, target);
         return response(job(id));
     }
@@ -189,7 +188,7 @@ public class JiraImportService {
         Set<Long> ids = values.stream().filter(v -> v.kind().equals("USER"))
                 .flatMap(v -> Stream.of(v.target(), v.candidate()).filter(Objects::nonNull))
                 .map(Long::valueOf).collect(Collectors.toSet());
-        Map<Long, JiraMemberDirectory.Member> members = ids.isEmpty() ? Map.of() : directory.members(ids);
+        Map<Long, JiraMemberDirectory.Member> members = ids.isEmpty() ? Map.of() : members(ids);
         Map<String, List<JiraOption>> options = new LinkedHashMap<>();
         if (target != null) {
             JiraValueMatcher.allOptions(target).forEach((kind, list) -> options.put(kind,
@@ -233,11 +232,20 @@ public class JiraImportService {
         return values(userId, id);
     }
 
+    private Map<Long, JiraMemberDirectory.Member> members(Collection<Long> ids) {
+        try {
+            return directory.members(ids);
+        } catch (MigrationStageException e) {
+            // org가 거부한 것은 확인하지 못한 것이다 — 없는 사람으로도, 맞는 사람으로도 치지 않는다
+            throw new ForbiddenException(JiraCodes.text(e.getCode()));
+        }
+    }
+
     private void requireHumans(List<Long> people) {
         if (people.isEmpty()) {
             return;
         }
-        Map<Long, JiraMemberDirectory.Member> members = directory.members(people);
+        Map<Long, JiraMemberDirectory.Member> members = members(people);
         for (Long person : people) {
             JiraMemberDirectory.Member member = members.get(person);
             if (member == null) {
@@ -335,13 +343,14 @@ public class JiraImportService {
         if (!open.isEmpty()) {
             checks.add(new JiraCheck("VALUES_UNMAPPED", "BLOCK", "짝짓지 않은 값이 " + open.size() + "개 있습니다: " + names(open)));
         }
+        workflowCheck(id, values, target).ifPresent(checks::add);
         long strangers = values.stream().filter(v -> v.kind().equals("USER") && v.target() == null).count();
         if (strangers > 0) {
             checks.add(new JiraCheck("USERS_UNMAPPED", "WARN", "짝짓지 않은 사람이 " + strangers
                     + "명 있습니다 — 글에는 원래 이름만 남고, 담당자는 비워 둡니다"));
         }
         if (job.options().attachments()) {
-            checkAttachments(id, t, target, checks);
+            checkAttachments(id, job.runNo(), t, target, checks);
         }
         if (!job.options().securedIssues()) {
             checks.add(new JiraCheck("SECURED_ISSUES_SKIPPED", "INFO", "보안 수준이 걸린 이슈는 가져오지 않습니다"));
@@ -352,7 +361,35 @@ public class JiraImportService {
                 conflicts);
     }
 
-    private void checkAttachments(long id, JiraImportStore.Totals t, AlmImportClient.ProjectInfo target, List<JiraCheck> checks) {
+    /** 타입마다 쓸 수 있는 상태가 다르다 — 하나씩은 맞게 짝지어도 함께는 거부되는 짝을 실행 전에 찾는다. */
+    private Optional<JiraCheck> workflowCheck(long id, List<JiraImportStore.Value> values, AlmImportClient.ProjectInfo target) {
+        Map<String, JiraImportStore.Value> known = new HashMap<>();
+        values.forEach(v -> known.put(v.kind() + ":" + v.sourceId(), v));
+        List<String> broken = new ArrayList<>();
+        for (JiraImportStore.Workflow w : store.workflows(id)) {
+            JiraImportStore.Value type = known.get("TYPE:" + w.type());
+            JiraImportStore.Value status = known.get("STATUS:" + w.status());
+            if (type == null || status == null || type.target() == null || status.target() == null
+                    || !validTarget("STATUS", status.target(), target)) {
+                continue; // 안 정한 값은 위의 점검이 잡는다
+            }
+            List<String> allowed = target.statusIdsByType().get(type.target());
+            if (allowed != null && !allowed.contains(status.target())) {
+                broken.add("'" + name("TYPE", type, target) + "' 타입에는 '" + name("STATUS", status, target) + "' 상태가 없습니다(원본 '"
+                        + type.name() + "' · '" + status.name() + "' 이슈 " + w.issues() + "개)");
+            }
+        }
+        return broken.isEmpty() ? Optional.empty() : Optional.of(new JiraCheck("STATUS_NOT_ALLOWED", "BLOCK",
+                String.join(", ", broken.subList(0, Math.min(5, broken.size()))) + (broken.size() > 5 ? " 외 "
+                        + (broken.size() - 5) + "건" : "") + " — 타입이나 상태의 짝을 바꾸세요"));
+    }
+
+    private static String name(String kind, JiraImportStore.Value value, AlmImportClient.ProjectInfo target) {
+        return JiraValueMatcher.options(kind, target).stream().filter(o -> o.id().equals(value.target()))
+                .map(JiraValueMatcher.Option::name).findFirst().orElse(value.target());
+    }
+
+    private void checkAttachments(long id, int runNo, JiraImportStore.Totals t, AlmImportClient.ProjectInfo target, List<JiraCheck> checks) {
         long bytes = store.attachmentBytesWithin(id, target.maxAttachmentBytes());
         String total = JiraIssueImporter.human(bytes);
         long over = store.attachmentsOver(id, target.maxAttachmentBytes());
@@ -365,8 +402,9 @@ public class JiraImportService {
             checks.add(new JiraCheck("STORAGE_UNKNOWN", "INFO", "WorkTrack 저장소의 남은 공간을 알 수 없습니다 — 첨부 " + total
                     + "가 들어갈 자리가 있는지 확인하세요"));
         } else if (target.storageFreeBytes() < bytes) {
-            checks.add(new JiraCheck("STORAGE_LOW", "BLOCK", "WorkTrack 저장소 여유("
-                    + JiraIssueImporter.human(target.storageFreeBytes()) + ")가 첨부 크기(" + total + ")보다 작습니다"));
+            // 한 번 옮긴 뒤에는 새 파일만의 크기를 정확히 모른다(이슈 단위로 센다) — 막지 않고 알리기만 한다
+            checks.add(new JiraCheck("STORAGE_LOW", runNo == 0 ? "BLOCK" : "WARN", "WorkTrack 저장소 여유("
+                    + JiraIssueImporter.human(target.storageFreeBytes()) + ")가 앞으로 올릴 첨부 크기(" + total + ")보다 작습니다"));
         }
         long room = Math.min(staging.maxBytes() - staging.controlHeadroom(), staging.usage().freeBytes());
         if (!staging.writable()) {
@@ -422,7 +460,7 @@ public class JiraImportService {
                 });
         // 첫 실행은 점검 때 읽은 목록으로 바로 시작한다. 점검 뒤에 생긴 이슈는 변경분 가져오기가 잡는다
         boolean rescan = !mode.equals("RETRY") && job.runNo() > 0;
-        return started(() -> store.startRun(id, mode, rescan ? "SCAN" : "ISSUES", userId, skipConflicts), id);
+        return started(() -> store.startRun(job, mode, rescan ? "SCAN" : "ISSUES", userId, skipConflicts), id);
     }
 
     public JiraJobResponse pause(long userId, long id) {
@@ -573,7 +611,7 @@ public class JiraImportService {
     }
 
     private void requireAdmin(long userId) {
-        if (!permissions.accessibleSpaces(userId).all()) {
+        if (!permissions.isGlobalAdmin(userId)) {
             throw new ForbiddenException("Jira 이관은 전역 관리자만 할 수 있습니다");
         }
     }
@@ -590,6 +628,13 @@ public class JiraImportService {
     private static void requireIdle(JiraImportStore.Job job) {
         if (job.active()) {
             throw new ConflictException("진행 중에는 바꿀 수 없습니다 — 끝나거나 멈춘 뒤에 바꾸세요");
+        }
+    }
+
+    /** WorkTrack이나 원본에 묻는 사이 다른 사람이 실행을 시작했거나 대상을 바꿨다. */
+    private static void requireChanged(boolean changed) {
+        if (!changed) {
+            throw new ConflictException("그 사이 작업 상태가 바뀌었습니다 — 화면을 새로 고치세요");
         }
     }
 

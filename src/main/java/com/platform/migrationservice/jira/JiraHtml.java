@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.LongFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -25,8 +26,11 @@ import java.util.regex.Pattern;
  */
 final class JiraHtml {
 
-    /** inlineImage는 본문에 넣을 우리 첨부 id, user는 짝지은 사람 id. 모르면 null을 돌려준다. */
-    record Context(String baseUrl, String projectKey, String targetKey,
+    /**
+     * inlineImage는 본문에 넣을 우리 첨부 id, issue는 원본 이슈 번호로 찾은 우리 이슈 키(실제로 옮긴 것만), user는 짝지은
+     * 사람 id. 모르면 null을 돌려준다.
+     */
+    record Context(String baseUrl, String projectKey, LongFunction<String> issue,
                    Function<ImageRef, Long> inlineImage, Function<String, Long> user) {
     }
 
@@ -318,8 +322,8 @@ final class JiraHtml {
             href = origin(context.baseUrl()) + href;
         }
         Long number = ownIssueNumber(href);
-        if (number != null) {
-            String target = context.targetKey() + "-" + number;
+        String target = number == null ? null : context.issue().apply(number);
+        if (target != null) {
             Element a = to.appendElement("a").attr("href", "/alm/browse/" + target);
             // 글자가 원래 키 그대로면 새 키로 맞춘다
             if (e.text().equals(context.projectKey() + "-" + number)) {

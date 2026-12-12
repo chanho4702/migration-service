@@ -30,8 +30,12 @@ final class JiraScan {
         }
         String title = JiraClient.text(fields, "summary");
         return new JiraImportStore.Scanned(id, key, Long.parseLong(key.substring(dash + 1)), cut(title == null ? key : title),
-                JiraClient.text(fields, "updated"), count(fields.path("comment"), "comments"), attachments.size(), bytes,
+                JiraClient.text(fields, "updated"), id(type(fields)), id(status(fields)), count(fields.path("comment"), "comments"), attachments.size(), bytes,
                 max, count(fields.path("worklog"), "worklogs"));
+    }
+
+    private static String id(JiraImportStore.Value value) {
+        return value == null ? null : value.sourceId();
     }
 
     private static int count(JsonNode paged, String name) {

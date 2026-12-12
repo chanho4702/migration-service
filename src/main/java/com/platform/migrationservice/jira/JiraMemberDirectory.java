@@ -9,6 +9,6 @@ public interface JiraMemberDirectory {
     record Member(long id, String name, boolean active, boolean human) {
     }
 
-    /** 없는 id는 결과에 없다. org에 닿지 못하면 503 예외를 낸다(빈 결과로 삼키지 않는다). */
+    /** 없는 id는 결과에 없다. org에 닿지 못하면 503 예외, org가 요청을 거부하면 다시 하지 않을 실패를 낸다(빈 결과로 삼키지 않는다). */
     Map<Long, Member> members(Collection<Long> ids);
 }

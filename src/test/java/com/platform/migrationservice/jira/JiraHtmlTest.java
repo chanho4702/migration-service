@@ -17,7 +17,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Jira가 그린 HTML → WorkTrack 편집기 HTML. */
 class JiraHtmlTest {
 
-    private static final JiraHtml.Context CONTEXT = new JiraHtml.Context("https://acme.example/jira", "DEMO", "NEW",
+    private static final JiraHtml.Context CONTEXT = new JiraHtml.Context("https://acme.example/jira", "DEMO",
+            number -> number == 2 ? "NEW-2" : null,
             ref -> "601".equals(ref.id()) || ref.id() == null && "shot.png".equals(ref.filename()) ? Long.valueOf(77) : null,
             key -> Map.of("mia", 42L, "557058:a-b", 42L).get(key));
 
@@ -68,8 +69,9 @@ class JiraHtmlTest {
     @Test
     void 같은_프로젝트_이슈_링크만_우리_주소로() {
         assertThat(convert("<p><a class=\"issue-link\" href=\"https://acme.example/jira/browse/DEMO-2\">DEMO-2</a> "
-                + "<a href=\"/jira/browse/OTHER-3\">OTHER-3</a></p>"))
-                .isEqualTo("<p><a href=\"/alm/browse/NEW-2\">NEW-2</a> <a href=\"https://acme.example/jira/browse/OTHER-3\">OTHER-3</a></p>");
+                + "<a href=\"/jira/browse/OTHER-3\">OTHER-3</a> <a href=\"/jira/browse/DEMO-9\">DEMO-9</a></p>"))
+                .isEqualTo("<p><a href=\"/alm/browse/NEW-2\">NEW-2</a> <a href=\"https://acme.example/jira/browse/OTHER-3\">OTHER-3</a> "
+                        + "<a href=\"https://acme.example/jira/browse/DEMO-9\">DEMO-9</a></p>");
     }
 
     @Test

@@ -27,7 +27,8 @@ import java.util.stream.Collectors;
 @Slf4j
 public class GrpcPermissionClient implements PermissionClient {
 
-    private record CacheKey(long userId, long spaceId, SpaceAction action) {}
+    /** resourceId는 전역이면 빈 값이다(org proto 계약). */
+    private record CacheKey(long userId, ResourceType type, String resourceId, SpaceAction action) {}
 
     private final PermissionServiceGrpc.PermissionServiceBlockingStub stub;
     private final Cache<CacheKey, Boolean> cache = Caffeine.newBuilder()
@@ -41,22 +42,31 @@ public class GrpcPermissionClient implements PermissionClient {
 
     @Override
     public boolean isAllowed(long userId, long spaceId, SpaceAction action) {
-        return cache.get(new CacheKey(userId, spaceId, action), key -> {
+        return check(new CacheKey(userId, ResourceType.SPACE, String.valueOf(spaceId), action));
+    }
+
+    @Override
+    public boolean isGlobalAdmin(long userId) {
+        return check(new CacheKey(userId, ResourceType.GLOBAL, "", SpaceAction.ADMIN));
+    }
+
+    private boolean check(CacheKey asked) {
+        return cache.get(asked, key -> {
             try {
                 return stub.checkPermission(CheckPermissionRequest.newBuilder()
                         .setUserId(key.userId())
-                        .setResourceType(ResourceType.SPACE)
-                        .setResourceId(String.valueOf(key.spaceId()))
+                        .setResourceType(key.type())
+                        .setResourceId(key.resourceId())
                         .setAction(toProto(key.action()))
                         .build()).getAllowed();
             } catch (Exception exception) {
                 if (isUnavailable(exception)) {
-                    log.error("권한 서비스 불가 — 503 전파: user={} space={} action={}",
-                            key.userId(), key.spaceId(), key.action(), exception);
+                    log.error("권한 서비스 불가 — 503 전파: user={} {}={} action={}",
+                            key.userId(), key.type(), key.resourceId(), key.action(), exception);
                     throw new ServiceUnavailableException("권한 서비스에 연결할 수 없습니다");
                 }
-                log.warn("권한조회 실패 — fail-closed: user={} space={} action={}",
-                        key.userId(), key.spaceId(), key.action(), exception);
+                log.warn("권한조회 실패 — fail-closed: user={} {}={} action={}",
+                        key.userId(), key.type(), key.resourceId(), key.action(), exception);
                 return false;
             }
         });

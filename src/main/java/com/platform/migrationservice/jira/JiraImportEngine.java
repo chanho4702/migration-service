@@ -13,6 +13,8 @@ import org.springframework.stereotype.Component;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -34,11 +36,13 @@ public class JiraImportEngine {
 
     private static final Duration OUTAGE_WAIT = Duration.ofSeconds(30);
     private static final int RELATION_BATCH = 200;
+    private static final Duration TARGET_TTL = Duration.ofSeconds(30);
+    private static final DateTimeFormatter JQL_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").withZone(ZoneOffset.UTC);
     private static final Set<String> OUTAGE = Set.of(JiraCodes.ALM_UNAVAILABLE,
             GrpcMigrationPrincipalResolver.ORG_LOOKUP_UNAVAILABLE);
     /** 같은 실패가 모든 이슈에 되풀이될 오류 — 이슈를 하나씩 태우지 않고 멈춘다. */
     private static final Set<String> STOP = Set.of(JiraCodes.AUTH, JiraCodes.REDIRECT_REFUSED, JiraCodes.ALM_AUTH,
-            JiraCodes.ALM_TARGET_GONE, JiraCodes.SECRET);
+            JiraCodes.ALM_TARGET_GONE, JiraCodes.SECRET, JiraCodes.ORG_REJECTED);
 
     private final JiraImportStore store;
     private final JiraClient jira;
@@ -51,6 +55,21 @@ public class JiraImportEngine {
 
     /** 지금 이 노드가 처리 중인 점유. 하트비트가 늘린다. */
     private final Set<UUID> held = ConcurrentHashMap.newKeySet();
+
+    private record Target(AlmImportClient.ProjectInfo project, Instant readAt) {
+    }
+
+    private final Map<Long, Target> targets = new ConcurrentHashMap<>();
+
+    /** 대상 프로젝트 정보. WorkTrack이 이슈 수까지 세어 주는 값이라 이슈마다 묻지 않는다 — 틀린 값은 쓸 때 WorkTrack이 거부한다. */
+    private AlmImportClient.ProjectInfo target(JiraImportStore.Job job) {
+        Target known = targets.get(job.id());
+        if (known == null || known.readAt().isBefore(Instant.now().minus(TARGET_TTL))) {
+            known = new Target(alm.project(job.targetProjectId()), Instant.now());
+            targets.put(job.id(), known);
+        }
+        return known.project();
+    }
 
     /** @return 한 일이 있으면 true */
     public boolean tick() {
@@ -83,7 +102,7 @@ public class JiraImportEngine {
             throw MigrationStageException.permanent(JiraCodes.AUTH);
         }
         try {
-            return new JiraCredentials(job.kind(), job.baseUrl(), job.email(), cipher.decrypt(job.token()));
+            return new JiraCredentials(job.kind(), job.baseUrl(), job.email(), cipher.decrypt(job.token()), true);
         } catch (RuntimeException e) {
             throw MigrationStageException.permanent(JiraCodes.SECRET);
         }
@@ -115,9 +134,9 @@ public class JiraImportEngine {
             store.releaseStep(job, f.pause, f.code, false);
         } else if (f.retryable && job.attempts() + 1 < properties.maxAttempts()) {
             store.releaseStep(job, f.pause, f.code, true);
-        } else if (store.lockStep(job)) {
+        } else {
             // 실행 중이었다면 멈춰 두고 고친 뒤 이어서 하게 한다. 점검은 다시 누르면 된다
-            store.stop(job.id(), job.status().equals("RUNNING") ? "PAUSED" : "FAILED", List.of(job.status()), f.code, false);
+            store.stopByStep(job, job.status().equals("RUNNING") ? "PAUSED" : "FAILED", f.code);
         }
     }
 
@@ -174,9 +193,10 @@ public class JiraImportEngine {
     private static String jql(JiraImportStore.Job job) {
         String jql = "project = \"" + job.projectKey() + "\"";
         if (job.phase().equals("SCAN") && "DELTA".equals(job.runMode()) && job.syncedAt() != null) {
-            // 절대 시각은 토큰 주인의 시간대로 읽힌다. 상대 분은 시간대와 상관없다. 시계 차이로 10분을 더 본다
-            long minutes = Duration.between(job.syncedAt(), Instant.now()).toMinutes() + 10;
-            jql += " AND updated >= \"-" + minutes + "m\"";
+            // 훑는 동안 같은 조건이어야 쪽 사이에서 이슈가 새지 않는다 — 상대 시각("-30m")은 요청마다 움직인다. 절대 시각은
+            // 토큰 주인의 시간대로 읽히는데 그 시간대를 알 길이 없어, 가장 늦은 시간대(UTC-12)로 읽혀도 기준보다 이르게 적는다.
+            // 시계 차이로 10분을 더 본다. 많게는 하루치를 더 훑지만, 수정 시각이 그대로인 이슈는 원장이 다시 집지 않는다
+            jql += " AND updated >= \"" + JQL_TIME.format(job.syncedAt().minus(Duration.ofHours(12)).minus(Duration.ofMinutes(10))) + "\"";
         }
         return jql + " ORDER BY key ASC";
     }
@@ -268,7 +288,7 @@ public class JiraImportEngine {
         JiraImportStore.Value value = store.value(job.id(), "LINK_TYPE", sourceId).orElse(null);
         if (value == null || value.target() == null) {
             JiraValueMatcher.Suggestion same = value == null ? null
-                    : JiraValueMatcher.suggest(value, alm.project(job.targetProjectId()));
+                    : JiraValueMatcher.suggest(value, target(job));
             return same != null && same.exact() ? same.target() : null;
         }
         return value.target().equals(JiraValueMatcher.SKIP) ? null : value.target();
@@ -351,7 +371,7 @@ public class JiraImportEngine {
             return; // 멈추기가 점유를 이미 풀었다
         }
         try {
-            JiraIssueImporter.Result result = importer.run(job, credentials(job), alm.project(job.targetProjectId()), row,
+            JiraIssueImporter.Result result = importer.run(job, credentials(job), target(job), row,
                     () -> store.holds(row));
             if (store.finishIssue(row, result.status(), result.errorCode(), result.targetId(), result.targetKey(),
                     result.counts()) && job.errorCode() != null) {
@@ -375,9 +395,7 @@ public class JiraImportEngine {
         }
         if (STOP.contains(f.code)) {
             log.warn("Jira 이관을 멈춘다: job={} code={}", job.id(), f.code);
-            if (store.holds(row)) {
-                store.stop(job.id(), "PAUSED", List.of("RUNNING"), f.code, false);
-            }
+            store.stopByIssue(row, f.code);
             return;
         }
         if (f.retryable && row.attempts() + 1 < properties.maxAttempts()) {

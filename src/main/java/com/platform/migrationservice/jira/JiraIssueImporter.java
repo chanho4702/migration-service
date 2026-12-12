@@ -19,6 +19,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
@@ -72,6 +73,7 @@ class JiraIssueImporter {
         private final JiraPeople.Session session;
         private final Map<String, Long> imageById = new HashMap<>();
         private final Map<String, Long> imageByName = new HashMap<>();
+        private final Map<String, Optional<String>> importedIssues = new HashMap<>();
         private String key;
         private int commentsTotal;
         private int commentsDone;
@@ -165,6 +167,8 @@ class JiraIssueImporter {
             if (job.options().watchers()) {
                 copyWatchers(saved.issueId(), fields, importKey);
             }
+            store.saveBodyLinks(row, importedIssues.entrySet().stream().filter(e -> e.getValue().isEmpty())
+                    .map(Map.Entry::getKey).collect(Collectors.toSet()));
             boolean partial = attachmentsFailed > 0;
             return result(partial ? "PARTIAL" : "DONE", partial ? "ATTACHMENT_FAILED" : null, saved);
         }
@@ -297,7 +301,7 @@ class JiraIssueImporter {
             String html;
             if (rendered != null) {
                 JiraHtml.Result converted = JiraHtml.convert(rendered, new JiraHtml.Context(job.baseUrl(), job.projectKey(),
-                        target.key(), this::inlineImage, session::mentioned));
+                        this::importedIssue, this::inlineImage, session::mentioned));
                 html = converted.html();
                 if (converted.missingImages() > 0) {
                     warn("IMAGE_MISSING", ref, what + "의 그림 " + converted.missingImages() + "개를 찾지 못해 이름만 남겼습니다");
@@ -316,6 +320,15 @@ class JiraIssueImporter {
                 warn("BODY_LONG", ref, "설명이 5만 자를 넘습니다. 볼 수는 있지만 화면에서 고쳐 저장하려면 줄여야 합니다");
             }
             return html;
+        }
+
+        /** 실제로 옮긴 이슈만 우리 주소로 바꾼다. 나머지는 원본 주소를 두고 적어 둔다 — 나중에 옮기면 이 이슈를 다시 처리한다. */
+        private String importedIssue(long number) {
+            if (number == row.number()) {
+                return target.key() + "-" + number;
+            }
+            String sourceKey = job.projectKey() + "-" + number;
+            return importedIssues.computeIfAbsent(sourceKey, k -> store.importedKey(job.id(), k)).orElse(null);
         }
 
         private Long inlineImage(JiraHtml.ImageRef ref) {
@@ -509,7 +522,10 @@ class JiraIssueImporter {
                         + String.join(", ", unknown.subList(0, Math.min(20, unknown.size()))));
             }
             if (!ids.isEmpty()) {
-                alm.putWatchers(scope, issueId, importKey, ids.stream().limit(1000).toList());
+                List<Long> all = List.copyOf(ids);
+                for (int from = 0; from < all.size(); from += 1000) {
+                    alm.putWatchers(scope, issueId, importKey, all.subList(from, Math.min(from + 1000, all.size())));
+                }
             }
         }
 

@@ -13,6 +13,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -24,6 +25,10 @@ public class JiraImportStore {
 
     /** 훑기를 끝냈다는 표시. 다음 일(사람 찾기)이 실패해도 처음부터 다시 훑지 않는다. */
     static final String SCAN_DONE = "#done";
+
+    private static final String ISSUES_DONE = "j.status = 'RUNNING' AND j.phase = 'ISSUES' AND NOT EXISTS (SELECT 1 "
+            + "FROM jira_import_issue i WHERE i.job_id = j.id AND i.status IN ('PENDING', 'RUNNING'))";
+    private static final String IDLE = "status NOT IN ('ANALYZING', 'RUNNING')";
 
     record Job(long id, String name, String status, String phase, JiraKind kind, String baseUrl, String email,
                String token, String projectKey, String sourceProjectId, String sourceProjectName, Long sourceTotal,
@@ -68,7 +73,11 @@ public class JiraImportStore {
                   int worklogsSkipped) {
     }
 
-    record Scanned(String sourceId, String key, long number, String title, String updated, int comments,
+    /** 원본의 타입·상태 짝과 그 이슈 수. */
+    record Workflow(String type, String status, long issues) {
+    }
+
+    record Scanned(String sourceId, String key, long number, String title, String updated, String type, String status, int comments,
                    int attachments, long attachmentBytes, long attachmentMax, int worklogs) {
     }
 
@@ -133,15 +142,17 @@ public class JiraImportStore {
     // -- 작업 ---------------------------------------------------------
 
     long create(String name, JiraCredentials c, String encryptedToken, String projectKey, String projectId,
-                String projectName, Options o, long userId) {
+                String projectName, AlmImportClient.ProjectInfo target, Options o, long userId) {
         Timestamp now = now();
         return jdbc.queryForObject("""
                 INSERT INTO jira_import_job (name, status, phase, source_kind, base_url, email, auth_token, project_key,
-                    source_project_id, source_project_name, include_comments, include_attachments, include_worklogs,
+                    source_project_id, source_project_name, target_project_id, target_project_key, target_project_name,
+                    include_comments, include_attachments, include_worklogs,
                     include_watchers, include_secured, ready_at, created_by, created_at, updated_at)
-                VALUES (?, 'ANALYZING', 'ANALYZE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+                VALUES (?, 'ANALYZING', 'ANALYZE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
                 """, Long.class, name, c.kind().name(), c.baseUrl(), c.email(), encryptedToken, projectKey, projectId,
-                projectName, o.comments(), o.attachments(), o.worklogs(), o.watchers(), o.securedIssues(), now, userId,
+                projectName, target == null ? null : target.id(), target == null ? null : target.key(),
+                target == null ? null : target.name(), o.comments(), o.attachments(), o.worklogs(), o.watchers(), o.securedIssues(), now, userId,
                 now, now);
     }
 
@@ -157,20 +168,22 @@ public class JiraImportStore {
         return jdbc.update("DELETE FROM jira_import_job WHERE id = ? AND status NOT IN ('ANALYZING', 'RUNNING')", id) == 1;
     }
 
-    void setTarget(long id, AlmImportClient.ProjectInfo target) {
-        jdbc.update("UPDATE jira_import_job SET target_project_id = ?, target_project_key = ?, target_project_name = ?, "
-                + "updated_at = now() WHERE id = ?", target.id(), target.key(), target.name(), id);
+    /** 화면이 본 그 상태일 때만 바꾼다 — WorkTrack에 묻는 사이 시작된 실행의 대상을 갈아 끼우지 않는다. */
+    boolean setTarget(Job seen, AlmImportClient.ProjectInfo target) {
+        return jdbc.update("UPDATE jira_import_job SET target_project_id = ?, target_project_key = ?, target_project_name = ?, "
+                        + "updated_at = now() WHERE id = ? AND status = ? AND run_no = ? AND target_project_id IS NOT DISTINCT FROM ?::bigint",
+                target.id(), target.key(), target.name(), seen.id(), seen.status(), seen.runNo(), seen.targetProjectId()) == 1;
     }
 
-    void setOptions(long id, Options o) {
-        jdbc.update("UPDATE jira_import_job SET include_comments = ?, include_attachments = ?, include_worklogs = ?, "
-                        + "include_watchers = ?, include_secured = ?, updated_at = now() WHERE id = ?",
-                o.comments(), o.attachments(), o.worklogs(), o.watchers(), o.securedIssues(), id);
+    boolean setOptions(long id, Options o) {
+        return jdbc.update("UPDATE jira_import_job SET include_comments = ?, include_attachments = ?, include_worklogs = ?, "
+                        + "include_watchers = ?, include_secured = ?, updated_at = now() WHERE id = ? AND " + IDLE,
+                o.comments(), o.attachments(), o.worklogs(), o.watchers(), o.securedIssues(), id) == 1;
     }
 
-    void setCredentials(long id, String email, String encryptedToken) {
-        jdbc.update("UPDATE jira_import_job SET email = ?, auth_token = ?, updated_at = now() WHERE id = ?", email,
-                encryptedToken, id);
+    boolean setCredentials(long id, String email, String encryptedToken) {
+        return jdbc.update("UPDATE jira_import_job SET email = ?, auth_token = ?, updated_at = now() WHERE id = ? AND " + IDLE,
+                email, encryptedToken, id) == 1;
     }
 
     List<Map<String, Object>> storedTokens() {
@@ -181,13 +194,13 @@ public class JiraImportStore {
         jdbc.update("UPDATE jira_import_job SET auth_token = ? WHERE id = ? AND auth_token = ?", after, id, before);
     }
 
-    /** 처음 점검 또는 다시 점검. 이미 옮긴 적이 있으면 항목은 남긴다(대상 이슈 번호·결과가 거기 있다). */
+    /** 처음 점검 또는 다시 점검. 목록을 비우므로 "끝까지 읽었다"는 표시(synced_at)도 함께 지운다. */
     @Transactional
     public boolean startAnalysis(long id) {
         int changed = jdbc.update("""
                 UPDATE jira_import_job SET status = 'ANALYZING', phase = 'ANALYZE', scan_cursor = NULL, scan_jql = NULL,
-                       scan_started_at = NULL, error_code = NULL, attempts = 0, ready_at = now(), lease_token = NULL,
-                       lease_until = NULL, updated_at = now()
+                       scan_started_at = NULL, synced_at = NULL, error_code = NULL, attempts = 0, ready_at = now(),
+                       lease_token = NULL, lease_until = NULL, updated_at = now()
                  WHERE id = ? AND run_no = 0 AND status IN ('READY', 'FAILED', 'CANCELLED')
                 """, id);
         if (changed == 1) {
@@ -198,17 +211,20 @@ public class JiraImportStore {
         return changed == 1;
     }
 
-    /** 실행 시작. phase는 원본을 다시 훑을지(SCAN) 이미 아는 이슈부터 할지(ISSUES)다. */
+    /**
+     * 실행 시작. phase는 원본을 다시 훑을지(SCAN) 이미 아는 이슈부터 할지(ISSUES)다. 점검을 통과한 그 대상일 때만 시작한다.
+     */
     @Transactional
-    public boolean startRun(long id, String mode, String phase, long userId, boolean skipConflicts) {
+    public boolean startRun(Job seen, String mode, String phase, long userId, boolean skipConflicts) {
+        long id = seen.id();
         int changed = jdbc.update("""
                 UPDATE jira_import_job SET status = 'RUNNING', phase = ?, run_no = run_no + 1, run_mode = ?,
                        run_started_at = now(), run_by = ?, skip_conflicts = ?, scan_cursor = NULL, scan_jql = NULL,
                        scan_started_at = NULL, error_code = NULL, attempts = 0, ready_at = now(), lease_token = NULL,
                        lease_until = NULL, finished_at = NULL, updated_at = now()
-                 WHERE id = ? AND synced_at IS NOT NULL
+                 WHERE id = ? AND synced_at IS NOT NULL AND run_no = ? AND target_project_id = ?
                    AND status IN ('READY', 'COMPLETED', 'COMPLETED_WITH_WARNINGS', 'FAILED', 'CANCELLED')
-                """, phase, mode, userId, skipConflicts, id);
+                """, phase, mode, userId, skipConflicts, id, seen.runNo(), seen.targetProjectId());
         if (changed == 1) {
             jdbc.update("""
                     UPDATE jira_import_issue SET status = 'PENDING', attempts = 0, ready_at = now(), claim_token = NULL,
@@ -234,6 +250,25 @@ public class JiraImportStore {
                     + "ready_at = now() WHERE job_id = ? AND status = 'RUNNING'", id);
         }
         return changed == 1;
+    }
+
+    /** 이 단계를 맡은 워커가 작업을 멈춘다. 점유를 잃었으면 아무것도 하지 않는다 — 이어받은 워커의 일을 끊지 않게. */
+    @Transactional
+    public boolean stopByStep(Job job, String status, String errorCode) {
+        return lockStep(job) && stop(job.id(), status, List.of(job.status()), errorCode, false);
+    }
+
+    /** 이 이슈를 맡은 워커가 작업을 멈춘다. 작업 → 이슈 순서로 잠근다({@link #stop}과 같다). */
+    @Transactional
+    public boolean stopByIssue(IssueRow row, String errorCode) {
+        lockJob(row.jobId());
+        boolean mine = !jdbc.queryForList("SELECT id FROM jira_import_issue WHERE id = ? AND claim_token = ? FOR UPDATE",
+                Long.class, row.id(), row.claimToken()).isEmpty();
+        return mine && stop(row.jobId(), "PAUSED", List.of("RUNNING"), errorCode, false);
+    }
+
+    private void lockJob(long id) {
+        jdbc.queryForList("SELECT id FROM jira_import_job WHERE id = ? FOR UPDATE", Long.class, id);
     }
 
     boolean resume(long id) {
@@ -286,11 +321,12 @@ public class JiraImportStore {
         boolean analyzing = job.phase().equals("ANALYZE");
         for (Scanned i : issues) {
             jdbc.update("""
-                    INSERT INTO jira_import_issue AS t (job_id, source_id, source_key, number, title, source_updated, status,
-                        ready_at, comments_total, attachments_total, attachment_bytes, attachment_max, worklogs_total, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, 'PENDING', now(), ?, ?, ?, ?, ?, now())
+                    INSERT INTO jira_import_issue AS t (job_id, source_id, source_key, number, title, source_updated, source_type, source_status,
+                        status, ready_at, comments_total, attachments_total, attachment_bytes, attachment_max, worklogs_total, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', now(), ?, ?, ?, ?, ?, now())
                     ON CONFLICT (job_id, source_id) DO UPDATE
                        SET source_key = EXCLUDED.source_key, number = EXCLUDED.number, title = EXCLUDED.title,
+                           source_type = EXCLUDED.source_type, source_status = EXCLUDED.source_status,
                            comments_total = EXCLUDED.comments_total, attachments_total = EXCLUDED.attachments_total,
                            attachment_bytes = EXCLUDED.attachment_bytes, attachment_max = EXCLUDED.attachment_max,
                            worklogs_total = EXCLUDED.worklogs_total, updated_at = now(),
@@ -298,7 +334,8 @@ public class JiraImportStore {
                            ready_at = CASE WHEN t.source_updated IS DISTINCT FROM EXCLUDED.source_updated THEN now() ELSE t.ready_at END,
                            status = CASE WHEN t.source_updated IS DISTINCT FROM EXCLUDED.source_updated THEN 'PENDING' ELSE t.status END,
                            source_updated = EXCLUDED.source_updated
-                    """, job.id(), i.sourceId(), i.key(), i.number(), i.title(), i.updated(), i.comments(),
+                    """, job.id(), i.sourceId(), i.key(), i.number(), i.title(), i.updated(), cut(i.type(), 255),
+                    cut(i.status(), 255), i.comments(),
                     i.attachments(), i.attachmentBytes(), i.attachmentMax(), i.worklogs());
         }
         for (Value v : values) {
@@ -315,7 +352,7 @@ public class JiraImportStore {
                 INSERT INTO jira_import_value AS t (job_id, kind, source_id, name, detail, username, uses)
                 VALUES (?, ?, ?, ?, ?, ?, 1)
                 ON CONFLICT (job_id, kind, source_id) DO UPDATE
-                   SET name = EXCLUDED.name, detail = COALESCE(EXCLUDED.detail, t.detail), uses = t.uses + ?
+                   SET name = EXCLUDED.name, detail = COALESCE(EXCLUDED.detail, t.detail), uses = GREATEST(t.uses + ?, 1)
                 """, jobId, v.kind(), cut(v.sourceId(), 255), cut(v.name(), 255), cut(v.detail(), 320),
                 cut(v.username(), 255), count ? 1 : 0);
     }
@@ -350,14 +387,42 @@ public class JiraImportStore {
         return jdbc.queryForObject("SELECT target_stats FROM jira_import_job WHERE id = ?", String.class, jobId);
     }
 
-    /** 남은 이슈가 없는 작업을 관계 잇기로 넘긴다. */
-    int closeIssuePhase() {
-        return jdbc.update("""
-                UPDATE jira_import_job j SET phase = 'RELATIONS', attempts = 0, ready_at = now(), updated_at = now()
-                 WHERE j.status = 'RUNNING' AND j.phase = 'ISSUES'
-                   AND NOT EXISTS (SELECT 1 FROM jira_import_issue i
-                                    WHERE i.job_id = j.id AND i.status IN ('PENDING', 'RUNNING'))
-                """);
+    /**
+     * 남은 이슈가 없는 작업을 관계 잇기로 넘긴다. 그 전에, 본문이 가리키던 이슈가 그사이 옮겨졌으면 그 글을 쓴 이슈를 한 번 더
+     * 처리하게 되돌린다 — 다시 처리하면 링크가 풀려 같은 이유로 또 돌아오지 않는다.
+     */
+    @Transactional
+    public void closeIssuePhase() {
+        for (Long id : jdbc.queryForList("SELECT j.id FROM jira_import_job j WHERE " + ISSUES_DONE + " FOR UPDATE SKIP LOCKED", Long.class)) {
+            int again = jdbc.update("""
+                    UPDATE jira_import_issue i SET status = 'PENDING', attempts = 0, ready_at = now(), updated_at = now()
+                     WHERE i.job_id = ? AND i.status IN ('DONE', 'PARTIAL')
+                       AND EXISTS (SELECT 1 FROM jira_import_body_link l
+                                     JOIN jira_import_issue t ON t.job_id = l.job_id AND t.source_key = l.to_key
+                                    WHERE l.issue_id = i.id AND t.target_key IS NOT NULL AND t.status IN ('DONE', 'PARTIAL'))
+                    """, id);
+            if (again == 0) {
+                // 다른 노드가 막 되돌려 놓았을 수 있어 잠근 뒤 다시 본다
+                jdbc.update("UPDATE jira_import_job j SET phase = 'RELATIONS', attempts = 0, ready_at = now(), updated_at = now() "
+                        + "WHERE j.id = ? AND " + ISSUES_DONE, id);
+            }
+        }
+    }
+
+    /** 원본 키의 이슈를 실제로 옮겼으면 우리 키. */
+    Optional<String> importedKey(long jobId, String sourceKey) {
+        return jdbc.queryForList("SELECT target_key FROM jira_import_issue WHERE job_id = ? AND source_key = ? "
+                + "AND target_key IS NOT NULL AND status <> 'SKIPPED'", String.class, jobId, sourceKey).stream().findFirst();
+    }
+
+    /** 이 이슈의 글이 가리키지만 아직 못 바꾼 이슈들. 지난번 것은 지운다. */
+    @Transactional
+    public void saveBodyLinks(IssueRow row, Set<String> sourceKeys) {
+        jdbc.update("DELETE FROM jira_import_body_link WHERE issue_id = ?", row.id());
+        for (String key : sourceKeys) {
+            jdbc.update("INSERT INTO jira_import_body_link (issue_id, job_id, to_key) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                    row.id(), row.jobId(), key);
+        }
     }
 
     // -- 이슈 점유 ------------------------------------------------------
@@ -403,6 +468,9 @@ public class JiraImportStore {
     /** 다시 하려고 되돌려 놓는다. pauseJob이면 같은 작업의 다른 이슈도 그때까지 집지 않는다. */
     @Transactional
     public void retryIssue(IssueRow row, Duration wait, String errorCode, boolean countAttempt, boolean pauseJob) {
+        if (pauseJob) {
+            lockJob(row.jobId());
+        }
         int changed = jdbc.update("UPDATE jira_import_issue SET status = 'PENDING', claim_token = NULL, lease_until = NULL, "
                         + "attempts = attempts + ?, error_code = ?, ready_at = now() + ? * interval '1 millisecond', "
                         + "updated_at = now() WHERE id = ? AND claim_token = ?",
@@ -469,16 +537,27 @@ public class JiraImportStore {
                 Long.class, jobId, bytes);
     }
 
-    /** 이관 상한을 넘는 파일은 올리지 않으니 저장소 여유를 볼 때 뺀다(이슈마다 가장 큰 파일만 안다). */
+    /**
+     * 앞으로 올릴 첨부 크기. 다 올린 이슈와 이관 상한을 넘는 파일(이슈마다 가장 큰 파일만 안다)은 뺀다. 일부만 올린 이슈는
+     * 통째로 센다 — 원장은 파일 하나하나를 모른다.
+     */
     long attachmentBytesWithin(long jobId, long limit) {
         return jdbc.queryForObject("SELECT COALESCE(sum(attachment_bytes - CASE WHEN attachment_max > ? THEN attachment_max "
-                + "ELSE 0 END), 0)::bigint FROM jira_import_issue WHERE job_id = ?", Long.class, limit, jobId);
+                + "ELSE 0 END), 0)::bigint FROM jira_import_issue WHERE job_id = ? AND attachments_done < attachments_total",
+                Long.class, limit, jobId);
     }
 
     // -- 짝짓기 ---------------------------------------------------------
 
+    List<Workflow> workflows(long jobId) {
+        return jdbc.query("SELECT source_type, source_status, count(*) FROM jira_import_issue WHERE job_id = ? "
+                        + "AND source_type IS NOT NULL AND source_status IS NOT NULL GROUP BY 1, 2 ORDER BY 3 DESC, 1, 2",
+                (rs, n) -> new Workflow(rs.getString(1), rs.getString(2), rs.getLong(3)), jobId);
+    }
+
+    /** 지금 원본에 있는 값만. 다시 점검해서 사라진 값(uses 0)은 결정만 남겨 두고 보이지 않는다. */
     List<Value> values(long jobId) {
-        return jdbc.query("SELECT * FROM jira_import_value WHERE job_id = ? ORDER BY kind, uses DESC, name", VALUE, jobId);
+        return jdbc.query("SELECT * FROM jira_import_value WHERE job_id = ? AND uses > 0 ORDER BY kind, uses DESC, name", VALUE, jobId);
     }
 
     Optional<Value> value(long jobId, String kind, String sourceId) {
@@ -487,7 +566,7 @@ public class JiraImportStore {
     }
 
     List<Value> usersToLookUp(long jobId, int limit) {
-        return jdbc.query("SELECT * FROM jira_import_value WHERE job_id = ? AND kind = 'USER' AND NOT looked_up "
+        return jdbc.query("SELECT * FROM jira_import_value WHERE job_id = ? AND kind = 'USER' AND uses > 0 AND NOT looked_up "
                 + "ORDER BY source_id LIMIT ?", VALUE, jobId, limit);
     }
 

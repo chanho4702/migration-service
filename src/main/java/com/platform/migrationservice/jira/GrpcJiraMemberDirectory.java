@@ -1,6 +1,8 @@
 package com.platform.migrationservice.jira;
 
 import com.platform.common.error.ServiceUnavailableException;
+import com.platform.migrationservice.migration.worker.MigrationStageException;
+import com.platform.migrationservice.permission.GrpcPermissionClient;
 import com.platform.proto.org.v1.GetMembersRequest;
 import com.platform.proto.org.v1.MemberInfo;
 import com.platform.proto.org.v1.PermissionServiceGrpc;
@@ -41,7 +43,11 @@ public class GrpcJiraMemberDirectory implements JiraMemberDirectory {
             } catch (StatusRuntimeException e) {
                 // 짝짓기를 확인하지 못했는데 "없는 사람"이라고 답하면 작성자가 조용히 떨어진다
                 log.error("org 구성원 조회 실패: {}", e.getStatus().getCode());
-                throw new ServiceUnavailableException("구성원 서비스에 연결할 수 없습니다");
+                if (GrpcPermissionClient.isUnavailable(e)) {
+                    throw new ServiceUnavailableException("구성원 서비스에 연결할 수 없습니다");
+                }
+                // 토큰이 틀렸거나 없는 메서드다 — 기다려도 낫지 않으니 작업을 멈추고 사람에게 알린다
+                throw MigrationStageException.permanent(JiraCodes.ORG_REJECTED);
             }
         }
         return found;

@@ -83,6 +83,39 @@ public class SourceRateLimiter {
         }
     }
 
+    /**
+     * 우리 쪽 예산을 기다리는 시간이면 {@code maxWait}까지 그 자리에서 기다린다. 일감 하나에 요청이 여럿이라, 예산이 작을 때
+     * 매번 미루면 첫 요청만 되풀이하고 끝나지 않는다. 원본이 쉬라고 한 시간(429·503)은 {@link #acquire}처럼 미룬다.
+     */
+    public void acquireWithin(String sourceRef, double defaultBudget, String throttledCode, Duration maxWait) {
+        State state = state(sourceRef, defaultBudget);
+        if (!state.pausedFor(clock.instant()).isZero()) {
+            acquire(sourceRef, defaultBudget, throttledCode);
+            return;
+        }
+        Duration wait = state.reserve(clock.instant(), nodes());
+        if (wait.isZero()) {
+            return;
+        }
+        if (wait.compareTo(maxWait) > 0) {
+            state.release();
+            throw MigrationStageException.throttled(throttledCode, jitter(wait));
+        }
+        metrics.throttled(sourceRef, wait);
+        try {
+            Thread.sleep(wait.toMillis());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw MigrationStageException.throttled(throttledCode, wait);
+        }
+        // 기다리는 사이 원본이 쉬라고 했으면 보내지 않는다
+        Duration paused = state(sourceRef, defaultBudget).pausedFor(clock.instant());
+        if (!paused.isZero()) {
+            state.release();
+            throw MigrationStageException.throttled(throttledCode, jitter(paused));
+        }
+    }
+
     /** 429·503(또는 연결 실패) — 모든 노드에 일시정지를 알리고 계수를 반으로. */
     public Duration onThrottled(String sourceRef, double defaultBudget, Duration retryAfter, int status) {
         State state = state(sourceRef, defaultBudget);
@@ -229,6 +262,10 @@ public class SourceRateLimiter {
                 return Duration.ZERO;
             }
             return Duration.ofNanos((long) (-tokens / rate * 1e9));
+        }
+
+        synchronized Duration pausedFor(Instant now) {
+            return pausedUntil != null && pausedUntil.isAfter(now) ? Duration.between(now, pausedUntil) : Duration.ZERO;
         }
 
         synchronized void release() {

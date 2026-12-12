@@ -41,6 +41,10 @@ class FakeJiraServer implements AutoCloseable {
     /** 다음 n개 요청에 429(Retry-After 1). */
     final AtomicInteger throttle = new AtomicInteger();
     volatile String validToken = TOKEN;
+    /** 토큰 주인의 프로필 시간대 — JQL의 절대 시각은 이 시간대로 읽힌다. */
+    volatile java.time.ZoneOffset ownerZone = java.time.ZoneOffset.ofHours(9);
+    /** 검색 한 번이 끝날 때마다 부른다 — 훑는 사이 원본이 바뀌는 것을 흉내 낸다. */
+    volatile Runnable afterSearch;
     private final HttpServer server;
 
     FakeJiraServer(JiraKind kind) {
@@ -236,8 +240,12 @@ class FakeJiraServer implements AutoCloseable {
 
     private void search(HttpExchange exchange, Map<String, String> query) throws IOException {
         List<ObjectNode> all = new ArrayList<>(issues.values());
-        if (query.get("jql").contains("updated >=")) {
-            all.removeIf(i -> !i.path("testRecent").asBoolean(false));
+        java.util.regex.Matcher bound = java.util.regex.Pattern.compile("updated >= \"([^\"]+)\"").matcher(query.get("jql"));
+        if (bound.find()) {
+            java.time.Instant from = bound.group(1).matches("-\\d+m")
+                    ? java.time.Instant.now().plus(java.time.Duration.ofMinutes(Long.parseLong(bound.group(1).replace("m", ""))))
+                    : java.time.LocalDateTime.parse(bound.group(1).replace(' ', 'T')).toInstant(ownerZone);
+            all.removeIf(i -> JiraIssueImporter.time(i.path("fields"), "updated", null).isBefore(from));
         }
         // 서버가 요청보다 적게 줄 수 있다 — 둘씩 끊는다
         int size = Math.min(2, Integer.parseInt(query.get("maxResults")));
@@ -267,6 +275,10 @@ class FakeJiraServer implements AutoCloseable {
             page.put("total", all.size()).put("startAt", start);
         }
         send(exchange, 200, page);
+        Runnable hook = afterSearch;
+        if (hook != null) {
+            hook.run();
+        }
     }
 
     private void page(HttpExchange exchange, String name, List<ObjectNode> all, int start, int size) throws IOException {

@@ -50,6 +50,12 @@ class FakeAlmImportServer {
     volatile java.util.function.Consumer<String> afterWrite;
     volatile boolean down;
     volatile String key = "DEMO";
+    volatile Long storageFreeBytes = 1_000_000L;
+    /** 에픽이 쓸 수 있는 상태. 다른 타입은 셋 다 쓴다. */
+    volatile List<String> epicStatuses = List.of("todo", "doing", "done");
+    /** 프로젝트 정보를 읽힌 수와, 읽힌 직후(응답 전) 한 번 부르는 일. */
+    final java.util.concurrent.atomic.AtomicInteger projectReads = new java.util.concurrent.atomic.AtomicInteger();
+    volatile Runnable onProject;
     private long nextId = 100;
     private final HttpServer server;
 
@@ -76,6 +82,10 @@ class FakeAlmImportServer {
         afterWrite = null;
         down = false;
         key = "DEMO";
+        storageFreeBytes = 1_000_000L;
+        epicStatuses = List.of("todo", "doing", "done");
+        projectReads.set(0);
+        onProject = null;
     }
 
     static JsonNode fixture(String name) {
@@ -204,7 +214,19 @@ class FakeAlmImportServer {
     }
 
     private ObjectNode project() {
+        projectReads.incrementAndGet();
+        Runnable hook = onProject;
+        onProject = null;
+        if (hook != null) {
+            hook.run();
+        }
         ObjectNode project = fixture("project-response").deepCopy();
+        project.put("storageFreeBytes", storageFreeBytes);
+        ObjectNode workflows = project.putObject("statusIdsByType");
+        for (String type : List.of("task", "subtask", "epic")) {
+            ArrayNode allowed = workflows.putArray(type);
+            (type.equals("epic") ? epicStatuses : List.of("todo", "doing", "done")).forEach(allowed::add);
+        }
         long last = Math.max(occupied.isEmpty() ? 0 : occupied.last(),
                 issues.values().stream().mapToLong(i -> i.get("number").asLong()).max().orElse(0));
         project.put("key", key).put("lastIssueNumber", last).put("issueCount", issues.size() + occupied.size());
@@ -269,9 +291,15 @@ class FakeAlmImportServer {
 
     private ObjectNode items(String rest, JsonNode request, Headers headers) {
         if (rest.endsWith("/watchers")) {
-            List<Long> ids = new ArrayList<>();
-            request.get("userIds").forEach(id -> ids.add(id.asLong()));
-            watchers.put(headers.getFirst("X-Import-Key"), ids);
+            if (request.get("userIds").size() > 1000) {
+                throw new IllegalStateException("감시자는 한 번에 1000명까지다");
+            }
+            List<Long> ids = watchers.computeIfAbsent(headers.getFirst("X-Import-Key"), k -> new ArrayList<>());
+            request.get("userIds").forEach(id -> {
+                if (!ids.contains(id.asLong())) {
+                    ids.add(id.asLong());
+                }
+            });
             return null;
         }
         Map<String, ObjectNode> store = rest.endsWith("/comments") ? comments : worklogs;

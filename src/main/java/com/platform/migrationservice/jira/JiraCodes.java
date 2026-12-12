@@ -23,6 +23,7 @@ final class JiraCodes {
     static final String ALM_INTEGRITY = "ALM_INTEGRITY";
     static final String SIZE_MISMATCH = "ATTACHMENT_SIZE_MISMATCH";
     static final String STAGING_FULL = "STAGING_FULL";
+    static final String ORG_REJECTED = "ORG_REJECTED";
     static final String SECRET = "SECRET_UNREADABLE";
     static final String INTERNAL = "INTERNAL_ERROR";
 
@@ -46,6 +47,7 @@ final class JiraCodes {
             Map.entry(ALM_INTEGRITY, "첨부 내용이 전송 중에 달라졌습니다"),
             Map.entry(SIZE_MISMATCH, "받은 첨부 크기가 원본이 알려 준 크기와 다릅니다"),
             Map.entry(STAGING_FULL, "이관 임시 저장 공간이 가득 찼습니다"),
+            Map.entry(ORG_REJECTED, "구성원 서비스가 이관 엔진의 요청을 거부했습니다 — 서비스 간 토큰(PLATFORM_GRPC_TOKEN) 설정을 확인하세요"),
             Map.entry(SECRET, "저장된 원본 토큰을 읽을 수 없습니다 — 토큰을 다시 입력하세요"),
             Map.entry(INTERNAL, "이관 엔진 내부 오류입니다"));
 

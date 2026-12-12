@@ -20,6 +20,7 @@ public class FakePermissionClient implements PermissionClient {
 
     private final Set<Key> allowed = new HashSet<>();
     private final Set<Long> allowAllUsers = new HashSet<>();
+    private final Set<Long> globalUsers = new HashSet<>();
 
     public void allow(long userId, long spaceId, SpaceAction action) {
         allowed.add(new Key(userId, spaceId, action));
@@ -30,7 +31,13 @@ public class FakePermissionClient implements PermissionClient {
         allowAllUsers.add(userId);
     }
 
+    /** 전역 열람·편집 권한만 있는 사람 — 모든 곳을 보지만 관리자는 아니다. */
+    public void grantGlobalWithoutAdmin(long userId) {
+        globalUsers.add(userId);
+    }
+
     public void reset() {
+        globalUsers.clear();
         allowed.clear();
         allowAllUsers.clear();
     }
@@ -41,8 +48,13 @@ public class FakePermissionClient implements PermissionClient {
     }
 
     @Override
+    public boolean isGlobalAdmin(long userId) {
+        return allowAllUsers.contains(userId);
+    }
+
+    @Override
     public AccessScope accessibleSpaces(long userId) {
-        if (allowAllUsers.contains(userId)) {
+        if (allowAllUsers.contains(userId) || globalUsers.contains(userId)) {
             return new AccessScope(true, Set.of());
         }
         Set<Long> ids = new HashSet<>();

@@ -62,6 +62,9 @@ CREATE TABLE jira_import_issue (
     number             BIGINT        NOT NULL,
     title              VARCHAR(300)  NOT NULL,
     source_updated     VARCHAR(64),
+    -- 원본 타입·상태의 id. 짝지은 타입이 짝지은 상태를 쓸 수 있는지 실행 전에 본다
+    source_type        VARCHAR(255),
+    source_status      VARCHAR(255),
     status             VARCHAR(16)   NOT NULL,
     attempts           INTEGER       NOT NULL DEFAULT 0,
     ready_at           TIMESTAMPTZ   NOT NULL,
@@ -90,6 +93,15 @@ CREATE TABLE jira_import_issue (
 CREATE INDEX idx_jira_import_issue_due ON jira_import_issue (job_id, number) WHERE status IN ('PENDING', 'RUNNING');
 CREATE INDEX idx_jira_import_issue_status ON jira_import_issue (job_id, status, number);
 CREATE INDEX idx_jira_import_issue_key ON jira_import_issue (job_id, source_key);
+
+-- 본문·댓글이 가리키지만 아직 옮기지 않은 같은 프로젝트의 이슈. 글에는 원본 주소를 두고, 그 이슈를 나중에 옮기면 이 이슈를
+-- 한 번 더 처리해 우리 주소로 바꾼다
+CREATE TABLE jira_import_body_link (
+    issue_id    BIGINT        NOT NULL REFERENCES jira_import_issue (id) ON DELETE CASCADE,
+    job_id      BIGINT        NOT NULL,
+    to_key      VARCHAR(128)  NOT NULL,
+    PRIMARY KEY (issue_id, to_key)
+);
 
 -- 짝지을 값(상태·타입·우선순위·해결·링크 종류·사람). target이 비면 아직 안 정한 것
 CREATE TABLE jira_import_value (

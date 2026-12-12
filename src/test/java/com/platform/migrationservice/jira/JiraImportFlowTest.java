@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.platform.migrationservice.migration.confluence.restriction.FakeMigrationPrincipalResolver;
+import com.platform.migrationservice.migration.ratelimit.SourceRateLimiter;
 import com.platform.migrationservice.permission.FakePermissionClient;
 import com.platform.migrationservice.support.TestLedger;
 import org.junit.jupiter.api.AfterEach;
@@ -13,6 +14,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.system.CapturedOutput;
@@ -72,6 +74,7 @@ class JiraImportFlowTest {
     @Autowired FakeJiraMemberDirectory directory;
     @Autowired JiraImportEngine engine;
     @Autowired JiraImportStore store;
+    @Autowired SourceRateLimiter limiter;
     MockMvc mvc;
     FakeJiraServer jira;
     final List<String> responses = new ArrayList<>();
@@ -505,8 +508,8 @@ class JiraImportFlowTest {
         long id = readyJob();
         runAll(id, null);
         ObjectNode main = jira.issues.get("10002");
-        main.put("testRecent", true);
-        FakeJiraServer.fields(main).put("summary", "고친 제목").put("updated", "2026-12-01T09:00:00.000+0900");
+        FakeJiraServer.fields(main).put("summary", "고친 제목").put("updated", java.time.Instant.now().truncatedTo(
+                java.time.temporal.ChronoUnit.SECONDS).toString());
         jira.comment("10002", "7902", "mia", "Mia Krystof", "<p>새 댓글</p>");
         call(200, HttpMethod.PUT, "/jobs/" + id + "/credentials", object().put("token", FakeJiraServer.TOKEN));
         jira.requests.clear();
@@ -743,5 +746,230 @@ class JiraImportFlowTest {
         assertThat(jdbc.queryForObject("SELECT auth_token FROM jira_import_job WHERE id = ?", String.class, id)).isNull();
         call(204, HttpMethod.DELETE, "/jobs/" + id, null);
         call(404, HttpMethod.GET, "/jobs/" + id, null);
+    }
+
+    // -- 독립 리뷰에서 나온 것 ------------------------------------------------
+
+    @Test
+    void 전역_권한이_있어도_관리자가_아니면_쓸_수_없다() throws Exception {
+        rich(JiraKind.CLOUD);
+        long id = createJob();
+        permissions.reset();
+        permissions.grantGlobalWithoutAdmin(ADMIN);
+        call(403, HttpMethod.GET, "/jobs", null);
+        call(403, HttpMethod.GET, "/jobs/" + id, null);
+        call(403, HttpMethod.POST, "/probe", object().set("source", source()));
+    }
+
+    @Test
+    void 다시_점검하다_실패하면_옛_목록으로_실행하지_않는다() {
+        rich(JiraKind.CLOUD);
+        long id = readyJob();
+        jira.validToken = "expired";
+        post("/jobs/" + id + "/analyze", null);
+        drain();
+        JsonNode job = get("/jobs/" + id);
+        assertThat(job.get("status").asText()).isEqualTo("FAILED");
+        assertThat(codes(get("/jobs/" + id + "/preflight"))).contains("NOT_ANALYZED");
+        call(409, HttpMethod.POST, "/jobs/" + id + "/run", object());
+    }
+
+    @Test
+    void 대상을_고르는_사이_실행이_시작되면_바꾸지_않는다() {
+        rich(JiraKind.CLOUD);
+        long id = readyJob();
+        alm.onProject = () -> jdbc.update("UPDATE jira_import_job SET status = 'RUNNING', phase = 'ISSUES', run_no = 1, run_by = 7, "
+                + "ready_at = now() + interval '1 hour' WHERE id = ?", id);
+        assertThat(call(409, HttpMethod.PUT, "/jobs/" + id + "/target", object().put("projectId", 7)).get("error").asText())
+                .contains("바뀌었습니다");
+    }
+
+    @Test
+    void 점검한_대상이_바뀌었으면_실행하지_않는다() {
+        rich(JiraKind.CLOUD);
+        long id = readyJob();
+        alm.onProject = () -> jdbc.update("UPDATE jira_import_job SET target_project_id = 8 WHERE id = ?", id);
+        call(409, HttpMethod.POST, "/jobs/" + id + "/run", object());
+        assertThat(jdbc.queryForObject("SELECT run_no FROM jira_import_job WHERE id = ?", Integer.class, id)).isZero();
+    }
+
+    @Test
+    void 설치형도_평문_주소로는_토큰을_보내지_않는다() {
+        ObjectNode probe = object();
+        probe.putObject("source").put("kind", "DC").put("token", FakeJiraServer.TOKEN).put("baseUrl", "http://jira.corp.invalid");
+        assertThat(call(400, HttpMethod.POST, "/probe", probe).get("error").asText()).contains("https");
+    }
+
+    @Test
+    void 허용_속도가_아주_낮아도_이슈를_끝까지_옮긴다() {
+        jira = new FakeJiraServer(JiraKind.CLOUD);
+        jira.issue("1", 1, "느린 원본");
+        jira.comment("1", "11", "mia", "Mia Krystof", "<p>댓글</p>");
+        long id = readyJob();
+        // 요청 하나에 2.2초 — 한 번에 기다려 주는 2초보다 길다
+        limiter.setBudget("jira:" + jira.url(), 0.45);
+        JsonNode job = runAll(id, null);
+        assertThat(job.get("progress").get("done").asLong()).isEqualTo(1);
+        assertThat(alm.comments).hasSize(1);
+    }
+
+    @Test
+    void 이미_올린_첨부는_남은_공간_계산에_넣지_않는다() {
+        rich(JiraKind.CLOUD);
+        long id = readyJob();
+        alm.storageFreeBytes = 5L;
+        assertThat(codes(get("/jobs/" + id + "/preflight"))).contains("STORAGE_LOW");
+        alm.storageFreeBytes = 1_000_000L;
+        runAll(id, null);
+        alm.storageFreeBytes = 5L;
+        assertThat(codes(get("/jobs/" + id + "/preflight"))).doesNotContain("STORAGE_LOW");
+    }
+
+    @Test
+    void 타입이_쓸_수_없는_상태로_짝지으면_실행_전에_막는다() {
+        rich(JiraKind.CLOUD);
+        alm.epicStatuses = List.of("done");
+        long id = readyJob();
+        JsonNode preflight = get("/jobs/" + id + "/preflight");
+        assertThat(codes(preflight)).contains("STATUS_NOT_ALLOWED");
+        assertThat(preflight.get("checks").toString()).contains("에픽", "할 일", "Epic", "Open");
+        assertThat(call(409, HttpMethod.POST, "/jobs/" + id + "/run", object()).get("error").asText()).contains("에픽");
+        alm.epicStatuses = List.of("todo", "done");
+        assertThat(codes(get("/jobs/" + id + "/preflight"))).doesNotContain("STATUS_NOT_ALLOWED");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {-12, -5, 0, 9, 14})
+    void 변경분의_시작은_훑는_동안_그대로고_토큰_주인의_시간대와_상관없다(int zone) {
+        rich(JiraKind.DC);
+        jira.ownerZone = java.time.ZoneOffset.ofHours(zone);
+        long id = readyJob();
+        runAll(id, null);
+        java.time.Instant synced = jdbc.queryForObject("SELECT synced_at FROM jira_import_job WHERE id = ?",
+                java.sql.Timestamp.class, id).toInstant();
+        // 훑기를 시작한 바로 그때 바뀐 이슈 셋 — 두 쪽에 걸친다
+        String just = java.time.OffsetDateTime.ofInstant(synced.minusSeconds(60), java.time.ZoneOffset.ofHours(9))
+                .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSxx"));
+        for (String issue : List.of("10001", "10002", "10003")) {
+            FakeJiraServer.fields(jira.issues.get(issue)).put("updated", just).put("summary", "고친 " + issue);
+        }
+        call(200, HttpMethod.PUT, "/jobs/" + id + "/credentials", object().put("token", FakeJiraServer.TOKEN));
+        jira.requests.clear();
+        runAll(id, "DELTA");
+        List<String> queries = jira.requests.stream().filter(r -> r.contains("/search?"))
+                .map(r -> r.replaceAll(".*jql=([^&]*).*", "$1")).toList();
+        assertThat(queries).hasSizeGreaterThan(1);
+        assertThat(Set.copyOf(queries)).as("쪽마다 같은 조건").hasSize(1);
+        assertThat(queries.get(0)).as("상대 시각은 요청마다 움직인다").doesNotMatch(".*%22-\\d+m%22.*");
+        assertThat(List.of(alm.issue(1), alm.issue(2), alm.issue(4))).allMatch(i -> i.get("title").asText().startsWith("고친"));
+    }
+
+    @Test
+    void 본문의_이슈_링크는_실제로_옮긴_이슈만_바꾸고_나중에_옮기면_그때_바꾼다() {
+        jira = new FakeJiraServer(JiraKind.CLOUD);
+        String link = "<a href=\"" + jira.url() + "/browse/DEMO-%1$d\">DEMO-%1$d</a>";
+        ObjectNode first = jira.issue("1", 1, "앞");
+        jira.description(first, "<p>" + link.formatted(1) + link.formatted(2) + link.formatted(3) + link.formatted(99) + "</p>");
+        jira.comment("1", "11", "mia", "Mia Krystof", "<p>" + link.formatted(2) + link.formatted(3) + "</p>");
+        jira.issue("2", 2, "뒤");
+        ObjectNode secured = jira.issue("3", 3, "보안");
+        FakeJiraServer.fields(secured).putObject("security").put("id", "1").put("name", "임원");
+        alm.key = "PAY";
+        long id = readyJob();
+        runAll(id, null);
+        String original = jira.url() + "/browse/DEMO-";
+        String body = alm.issue(1).get("description").asText();
+        assertThat(body).contains("/alm/browse/PAY-1\">PAY-1<", "/alm/browse/PAY-2\">PAY-2<", original + "3\">DEMO-3<",
+                original + "99\">DEMO-99<");
+        assertThat(put(":comment:11", alm.comments).get("body").asText()).contains("/alm/browse/PAY-2", original + "3");
+        assertThat(get("/jobs/" + id).get("progress").get("done").asLong()).isEqualTo(2);
+
+        // 보안 이슈까지 가져오기로 하고 다시 — 앞 이슈는 바뀌지 않았어도 링크가 따라온다
+        call(200, HttpMethod.PUT, "/jobs/" + id + "/credentials", object().put("token", FakeJiraServer.TOKEN));
+        call(200, HttpMethod.PUT, "/jobs/" + id + "/options", object().put("securedIssues", true));
+        runAll(id, "RETRY");
+        assertThat(alm.issue(1).get("description").asText()).contains("/alm/browse/PAY-3\">PAY-3<", original + "99\">DEMO-99<");
+        assertThat(put(":comment:11", alm.comments).get("body").asText()).contains("/alm/browse/PAY-3");
+    }
+
+    @Test
+    void 감시자가_천_명을_넘어도_모두_옮긴다() {
+        jira = new FakeJiraServer(JiraKind.DC);
+        ObjectNode issue = jira.issue("1", 1, "공지");
+        ArrayNode watchers = issue.putArray("testWatchers");
+        for (int i = 1; i <= 1001; i++) {
+            watchers.add(jira.user("w" + i, "감시자" + i, "w" + i + "@corp.example"));
+            resolver.mapUser("w" + i, 1000 + i);
+            directory.add(1000 + i, "감시자" + i, true);
+        }
+        ((ObjectNode) FakeJiraServer.fields(issue).get("watches")).put("watchCount", 1001);
+        runAll(readyJob(), null);
+        assertThat(alm.watchers.values().iterator().next()).hasSize(1001);
+    }
+
+    @Test
+    void 다시_점검해서_사라진_값은_짝짓지_않아도_된다() {
+        rich(JiraKind.CLOUD);
+        long id = createJob();
+        drain();
+        assertThat(get("/jobs/" + id + "/values").get("items").toString()).contains("Closed");
+        ((ObjectNode) FakeJiraServer.fields(jira.issues.get("10003")).get("status")).put("id", "31").put("name", "완료");
+        post("/jobs/" + id + "/analyze", null);
+        drain();
+        decide(id, "STATUS", "10", "todo");
+        JsonNode values = get("/jobs/" + id + "/values");
+        assertThat(values.get("undecided").asInt()).isZero();
+        assertThat(values.get("items").toString()).doesNotContain("Closed");
+        assertThat(codes(get("/jobs/" + id + "/preflight"))).doesNotContain("VALUES_UNMAPPED");
+    }
+
+    @Test
+    void 대상_프로젝트_정보를_이슈마다_다시_묻지_않는다() {
+        jira = new FakeJiraServer(JiraKind.CLOUD);
+        for (int i = 1; i <= 12; i++) {
+            jira.issue(String.valueOf(i), i, "이슈 " + i);
+        }
+        long id = readyJob();
+        post("/jobs/" + id + "/run", object());
+        alm.projectReads.set(0);
+        drain();
+        assertThat(alm.issues).hasSize(12);
+        assertThat(alm.projectReads.get()).isLessThanOrEqualTo(2);
+    }
+
+    @Test
+    void 점유를_잃은_워커는_작업을_멈추지_못한다() {
+        rich(JiraKind.CLOUD);
+        long id = readyJob();
+        post("/jobs/" + id + "/run", object());
+        JiraImportStore.IssueRow late = store.claimIssue(java.time.Duration.ofMinutes(5)).orElseThrow();
+        jdbc.update("UPDATE jira_import_issue SET claim_token = gen_random_uuid() WHERE id = ?", late.id());
+        assertThat(store.stopByIssue(late, "JIRA_AUTH")).isFalse();
+        assertThat(get("/jobs/" + id).get("status").asText()).isEqualTo("RUNNING");
+
+        jdbc.update("UPDATE jira_import_job SET phase = 'RELATIONS' WHERE id = ?", id);
+        JiraImportStore.Job step = store.claimStep(java.time.Duration.ofMinutes(5)).orElseThrow();
+        jdbc.update("UPDATE jira_import_job SET lease_token = gen_random_uuid() WHERE id = ?", id);
+        assertThat(store.stopByStep(step, "PAUSED", "X")).isFalse();
+        assertThat(get("/jobs/" + id).get("status").asText()).isEqualTo("RUNNING");
+
+        jdbc.update("UPDATE jira_import_job SET lease_token = ? WHERE id = ?", step.leaseToken(), id);
+        assertThat(store.stopByStep(step, "PAUSED", "X")).isTrue();
+        assertThat(get("/jobs/" + id).get("status").asText()).isEqualTo("PAUSED");
+    }
+
+    @Test
+    void 구성원_서비스가_거부하면_되풀이하지_않고_멈춘다() {
+        rich(JiraKind.CLOUD);
+        resolver.mapUser("mia.krystof", MIA);
+        directory.refused = true;
+        long id = createJob();
+        drain();
+        JsonNode job = get("/jobs/" + id);
+        assertThat(job.get("status").asText()).isEqualTo("FAILED");
+        assertThat(job.get("errorCode").asText()).isEqualTo("ORG_REJECTED");
+        ObjectNode person = object();
+        person.putArray("items").addObject().put("kind", "USER").put("sourceId", "jun").put("target", "42");
+        call(403, HttpMethod.PUT, "/jobs/" + id + "/values", person);
     }
 }
