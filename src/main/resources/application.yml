@@ -114,6 +114,21 @@ platform:
       # 노드가 동시에 열어 두는 노션 내보내기 세션(잡당 하나) 상한과 유휴 정리 시간. 빌려 간 세션은 상한을 넘겨도 닫지 않는다.
       export-sessions: ${MIGRATION_NOTION_EXPORT_SESSIONS:4}
       export-session-idle: ${MIGRATION_NOTION_EXPORT_SESSION_IDLE:PT30M}
+    # Jira → WorkTrack(alm-backend) 이관. ALM 내부망 주소다 — 요청에 내부 토큰이 붙으므로 공개 주소를 넣지 않는다.
+    alm:
+      base-uri: ${ALM_BACKEND_URI:http://localhost:9120}
+      # alm-backend의 ALM_IMPORT_TOKEN과 같은 값. "신,구" 회전 목록이면 첫 값을 보낸다. 비면 Jira 이관을 쓸 수 없다.
+      internal-token: ${ALM_IMPORT_TOKEN:}
+      connect-timeout: ${ALM_IMPORT_CONNECT_TIMEOUT:PT10S}
+      request-timeout: ${ALM_IMPORT_REQUEST_TIMEOUT:PT60S}
+    jira:
+      # 원본 Jira 사이트 하나의 초당 요청 예산(노드 전체 합). 429를 받으면 스스로 줄인다.
+      rate-limit: ${MIGRATION_JIRA_RATE_LIMIT:10}
+      # 첨부는 스트림이라 힙을 거의 쓰지 않는다. 이슈 JSON 하나의 상한(12MB)이 스레드마다 잡힐 수 있다.
+      threads: ${MIGRATION_JIRA_THREADS:2}
+      page-size: ${MIGRATION_JIRA_PAGE_SIZE:50}
+      connect-timeout: ${MIGRATION_JIRA_CONNECT_TIMEOUT:PT10S}
+      read-timeout: ${MIGRATION_JIRA_READ_TIMEOUT:PT60S}
     worker:
       enabled: ${MIGRATION_WORKER_ENABLED:true}
       # lease는 하트비트(lease/3)가 연장한다 — 노드가 죽었을 때 회수까지 걸리는 시간이다.
@@ -171,6 +186,8 @@ platform:
   migration:
     wiki:
       base-uri: ${WIKI_BACKEND_URI:http://localhost:19110}
+    alm:
+      base-uri: ${ALM_BACKEND_URI:http://localhost:19120}
 ---
 spring:
   config:

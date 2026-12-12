@@ -23,12 +23,17 @@ API(`/internal/wiki/import`)를 거친다. 이 서비스의 DB에는 위키 테�
 |---|---|---|
 | wiki-backend | HTTP `/internal/wiki/import/**`, `X-Internal-Token` + `X-Actor-Id` | 문서·첨부·댓글·제한 쓰기, 검증 조회 |
 | org-service | gRPC `CheckPermission`·`ListUserGrants`·`LookupMembers`·`LookupTeams` | 권한 판정, 원본 주체 대조 |
+| alm-backend | HTTP `/internal/alm/import/**`, `X-Internal-Token`(`ALM_IMPORT_TOKEN`) + `X-Actor-Id` | Jira 이관의 이슈·댓글·첨부·관계 쓰기, 대조 |
+| 원본 Jira Cloud·DC | HTTPS(아웃바운드) | 이슈·댓글·첨부·작업 기록 추출 |
 | 원본 컨플루언스 DC | HTTPS(아웃바운드) | 페이지·첨부·댓글·이력 추출 |
 | wiki-front `/admin/migrations` | 게이트웨이 `/api/migration/**` | 관리 화면 |
 
 계약의 정본은 설계 문서 §2이고, 예시는 wiki-backend의
 `src/test/resources/fixtures/import-api/*.json`이다. **필드를 바꾸려면 그 픽스처와 이 리포의
 `FakeWikiImportServer`를 함께 바꾼다** — 한쪽만 고치면 계약이 조용히 갈라진다.
+
+WorkTrack 쪽 계약은 alm-backend의 `src/test/resources/fixtures/alm-import-api/*.json`이 정본이고 이 리포에 같은 파일이 있다.
+**한쪽을 바꾸면 두 리포의 픽스처를 함께 바꾼다** — `FakeAlmImportServer`가 요청 필드 이름을 픽스처와 대조해 다르면 400을 낸다.
 
 ## 장애 전파 (지키지 않으면 데이터가 조용히 빠진다)
 
@@ -50,6 +55,15 @@ API(`/internal/wiki/import`)를 거친다. 이 서비스의 DB에는 위키 테�
   요약이 비면 "제목 없는 엔드포인트"가 레퍼런스에 실린다(`OpenApiDocsTest`가 먼저 깨진다).
   공통 규칙으로 안 잡히는 실패 코드는 `@ApiResponse`가 아니라 `@ApiFailures`로 선언한다 —
   `@ApiResponse`를 달면 springdoc이 성공 응답을 자동 생성하지 않아 2xx가 사라진다.
+
+## Jira 이관 (`jira` 패키지)
+
+- 원장이 따로다(`jira_import_*`, V12). 위키 원장·워커에 Jira를 끼워 넣지 않는다.
+- 검색·이슈 응답에 딸려 오는 댓글은 일부다. 댓글은 전용 주소로 끝까지 읽는다.
+- `visibility`·`jsdPublic=false`·`sd.public.comment` 댓글은 **옮기지 않는다**. 옮기면 정보 노출이다.
+- 첨부 주소는 우리가 만든 고정 경로만 쓴다(클라우드 `redirect=false`, DC `/secure/attachment`). 응답의 `content`는 무시한다.
+- 짝짓지 못한 사람은 id 0 + 원래 이름으로 보낸다. 실행한 관리자를 글쓴이로 넣지 않는다.
+- 기다리면 되는 실패(429·WorkTrack/org 내려감)는 시도 횟수를 쓰지 않고, 토큰·대상 문제는 작업을 `PAUSED`로 세운다.
 
 ## 빌드/테스트
 

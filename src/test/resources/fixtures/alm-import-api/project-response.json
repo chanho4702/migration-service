@@ -1,0 +1,15 @@
+{
+  "id": 7,
+  "key": "DEMO",
+  "name": "데모",
+  "issueCount": 0,
+  "lastIssueNumber": 0,
+  "types": [{"id": "task", "name": "작업"}],
+  "statuses": [{"id": "todo", "name": "할 일", "kind": "new"}],
+  "statusIdsByType": {"task": ["todo"]},
+  "priorities": [{"id": "medium", "name": "보통"}],
+  "linkTypes": [{"id": "blocks", "name": "차단", "outward": "차단함", "inward": "차단됨"}],
+  "resolutions": ["DONE", "WONT_DO", "DUPLICATE", "CANNOT_REPRODUCE"],
+  "maxAttachmentBytes": 65536,
+  "storageFreeBytes": 1000000
+}

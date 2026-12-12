@@ -54,6 +54,7 @@ FK도 없다.
 | GET | `/api/migration/{jobId}/items?status=&stage=&page=` | 대상 스페이스 ADMIN |
 | POST | `/api/migration/{jobId}/link-fixup` | 대상 스페이스 ADMIN |
 | GET | `/api/migration/{jobId}/report` | 대상 스페이스 ADMIN |
+| * | `/api/migration/jira/**` | 전역 관리자 — Jira → WorkTrack, 아래 절 |
 
 오류는 `{"error": 메시지}`(common-starter). org-service나 위키가 닿지 않으면 503이고, 그 밖의 권한
 실패는 fail-closed(403)다. `/start`·`/cancel`·`/items`·`/discover`는 잡 상태가 맞지 않으면 409다
@@ -137,6 +138,35 @@ Flyway `V1__migration_engine.sql` 하나다. 위키에 있던 V6·V7·V34·V35·
 `max-attempts`(5) · `batch-size`(25).
 DC 세부(`platform.migration.dc.*`): `connect-timeout`(PT10S) · `read-timeout`(PT60S) · `max-pages`(5000) ·
 `child-page-size`(200) · `comment-page-size`(100).
+
+Jira 이관(`platform.migration.alm.*`·`platform.migration.jira.*`):
+
+| 이름 | 기본값 | 뜻 |
+|---|---|---|
+| `ALM_BACKEND_URI` | `http://localhost:9120` | WorkTrack(alm-backend) **내부망** 주소 |
+| `ALM_IMPORT_TOKEN` | (빈 값) | alm-backend와 같은 값. `신,구` 회전 목록이면 첫 값을 보낸다. 비면 Jira 이관을 쓸 수 없다 |
+| `ALM_IMPORT_CONNECT_TIMEOUT` / `ALM_IMPORT_REQUEST_TIMEOUT` | `PT10S` / `PT60S` | 요청 제한 시간 |
+| `MIGRATION_JIRA_RATE_LIMIT` | `10` | 원본 사이트 하나의 초당 요청 수. 429를 받으면 스스로 줄인다 |
+| `MIGRATION_JIRA_THREADS` | `2` | Jira 전용 스레드 |
+| `MIGRATION_JIRA_PAGE_SIZE` | `50` | 이슈 목록 한 묶음(상한 100) |
+| `MIGRATION_JIRA_CONNECT_TIMEOUT` / `MIGRATION_JIRA_READ_TIMEOUT` | `PT10S` / `PT60S` | 원본 요청 제한 시간 |
+
+`MIGRATION_SECRET_KEY`가 없으면 Jira 작업을 만들 수 없다(토큰 평문 저장 없음).
+
+## Jira → WorkTrack 이관
+
+`com.platform.migrationservice.jira` 한 패키지다. 위키 이관 원장(`migration_*`)은 대상 스페이스·페이지를 전제로 하므로
+쓰지 않고 작은 원장(`jira_import_*`, V12)을 따로 둔다. 속도 제한기·비밀값 암호화·스테이징·사람 대조만 같은 부품을 쓴다.
+
+```
+ANALYZE(검색으로 목록·값 수집) → 사람이 대상·짝짓기 → [SCAN 변경분] → ISSUES → RELATIONS → VERIFY → DONE
+```
+
+- 이슈 하나는 이슈 → 첨부 → 설명 → 댓글 → 작업 기록 → 감시자 순서로 쓴다. 끊기면 그 이슈를 처음부터 다시 하고,
+  중복은 alm-backend의 원본 id 유일 제약이 막는다. 이미 올린 첨부는 내려받기 전에 물어 건너뛴다.
+- 첨부는 원본 → 스테이징 파일 → WorkTrack으로 흐른다. 크기와 sha256을 대조하고 파일은 바로 지운다.
+- 공개 범위가 제한된 댓글·작업 기록은 옮기지 않고 기록에 남긴다. 보안 수준이 걸린 이슈는 기본으로 건너뛴다.
+- 토큰은 작업이 끝나거나 취소되면 지운다.
 
 ## 배선 (X3에서 한다)
 

@@ -1,0 +1,9 @@
+{
+  "parents": [{"childKey": "jira:test.example:issue:10002", "parentKey": "jira:test.example:issue:10001"}],
+  "links": [{
+    "importKey": "jira:test.example:link:301",
+    "sourceKey": "jira:test.example:issue:10001",
+    "targetKey": "jira:test.example:issue:10002",
+    "type": "blocks"
+  }]
+}

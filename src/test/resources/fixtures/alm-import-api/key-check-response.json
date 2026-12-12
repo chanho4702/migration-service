@@ -1,0 +1,4 @@
+{
+  "taken": [{"number": 2, "key": "DEMO-2", "importKey": null}],
+  "imported": [{"importKey": "jira:test.example:issue:10001", "issueId": 41}]
+}

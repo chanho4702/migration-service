@@ -1,0 +1,4 @@
+{
+  "parents": [{"childKey": "jira:test.example:issue:10002", "outcome": "CREATED"}],
+  "links": [{"importKey": "jira:test.example:link:301", "outcome": "CREATED"}]
+}

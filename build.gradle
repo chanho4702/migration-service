@@ -89,6 +89,8 @@ springBoot { buildInfo() }
 tasks.named('test') {
     // 대용량(@Tag("scale")) 테스트는 기본 실행에서 뺀다 — 야간·수동: ./gradlew scaleTest
     useJUnitPlatform { excludeTags 'scale', 'archive-scale' }
+    // 스프링 컨텍스트가 프로퍼티 조합마다 캐시로 남는다 — 기본 512MB로는 전체 실행이 힙 부족으로 죽는다
+    maxHeapSize = '1g'
     // 골든 파일 재생성 스위치를 테스트 JVM까지 넘긴다: ./gradlew test -Dgolden.write=true
     systemProperty 'golden.write', System.getProperty('golden.write', 'false')
 }

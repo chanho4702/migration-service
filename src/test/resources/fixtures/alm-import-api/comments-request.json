@@ -1,0 +1,10 @@
+{
+  "items": [{
+    "importKey": "jira:test.example:comment:501",
+    "authorId": 0,
+    "authorName": "Mia Krystof",
+    "body": "<p>확인했습니다</p>",
+    "createdAt": "2026-09-02T00:00:00Z",
+    "updatedAt": null
+  }]
+}

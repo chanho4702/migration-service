@@ -1,0 +1,11 @@
+{
+  "items": [{
+    "importKey": "jira:test.example:worklog:701",
+    "authorId": 42,
+    "authorName": null,
+    "hours": 1.5,
+    "comment": "원인 확인",
+    "workedOn": "2026-09-03",
+    "createdAt": "2026-09-03T02:00:00Z"
+  }]
+}

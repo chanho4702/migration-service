@@ -1,0 +1,21 @@
+{
+  "number": 12,
+  "title": "로그인 후 첫 화면이 비어 있다",
+  "description": "<p>재현 순서</p>",
+  "type": "task",
+  "status": "done",
+  "priority": "high",
+  "assigneeId": 42,
+  "reporterId": 0,
+  "reporterName": "Mia Krystof",
+  "sourceUrl": "https://test.example/browse/DEMO-12",
+  "dueDate": "2026-09-30",
+  "estimateHours": 3.5,
+  "labels": ["regression"],
+  "resolution": "DONE",
+  "resolvedAt": "2026-09-10T04:12:00Z",
+  "components": ["화면"],
+  "fixVersion": {"name": "1.0", "released": true, "archived": false, "releaseDate": "2026-09-15"},
+  "createdAt": "2026-09-01T09:00:00Z",
+  "updatedAt": "2026-09-12T01:02:03Z"
+}

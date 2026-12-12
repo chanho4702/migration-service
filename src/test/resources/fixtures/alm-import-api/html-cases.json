@@ -1,0 +1,18 @@
+[
+  {"name": "문단과 강조", "html": "<p>가 <strong>나</strong> <em>다</em> <s>라</s> <code>마</code></p>", "sanitized": "<p>가 <strong>나</strong> <em>다</em> <s>라</s> <code>마</code></p>"},
+  {"name": "제목과 구분선", "html": "<h2>가</h2><h3>나</h3><hr>", "sanitized": "<h2>가</h2><h3>나</h3><hr>"},
+  {"name": "언어가 있는 코드", "html": "<pre><code class=\"language-java\">a &lt; b\n  c</code></pre>", "sanitized": "<pre><code class=\"language-java\">a &lt; b\n  c</code></pre>"},
+  {"name": "코드의 다른 class는 버린다", "html": "<pre><code class=\"x y\">a</code></pre>", "sanitized": "<pre><code>a</code></pre>"},
+  {"name": "표", "html": "<table><tbody><tr><th>가</th><td colspan=\"2\" style=\"x\">나</td></tr></tbody></table>", "sanitized": "<table><tbody><tr><th>가</th><td colspan=\"2\">나</td></tr></tbody></table>"},
+  {"name": "체크리스트", "html": "<ul data-type=\"taskList\"><li data-type=\"taskItem\" data-checked=\"true\"><p>가</p></li></ul>", "sanitized": "<ul data-type=\"taskList\"><li data-type=\"taskItem\" data-checked=\"true\"><p>가</p></li></ul>"},
+  {"name": "멘션", "html": "<span data-type=\"mention\" class=\"user-mention\" data-id=\"42\" data-label=\"김\">@김</span>", "sanitized": "<span data-type=\"mention\" class=\"user-mention\" data-id=\"42\" data-label=\"김\">@김</span>"},
+  {"name": "id가 숫자가 아닌 멘션은 글자만", "html": "<span data-type=\"mention\" data-id=\"x\">@김</span>", "sanitized": "@김"},
+  {"name": "우리 이슈 링크", "html": "<a href=\"/alm/browse/DEMO-1\">DEMO-1</a>", "sanitized": "<a href=\"/alm/browse/DEMO-1\">DEMO-1</a>"},
+  {"name": "밖으로 나가는 링크", "html": "<a href=\"https://a.example/x?y=1\" target=\"_blank\" onclick=\"z\">가</a>", "sanitized": "<a href=\"https://a.example/x?y=1\">가</a>"},
+  {"name": "자바스크립트 링크", "html": "<a href=\"JaVaScRiPt:alert(1)\">가</a><a href=\"data:text/html,x\">나</a>", "sanitized": "가나"},
+  {"name": "탭으로 숨긴 자바스크립트 링크", "html": "<a href=\"java\tscript:alert(1)\">가</a>", "sanitized": "가"},
+  {"name": "우리 첨부 그림", "html": "<img src=\"/api/alm/attachments/77/inline\" alt=\"가\" width=\"9\" onerror=\"x\">", "sanitized": "<img src=\"/api/alm/attachments/77/inline\" alt=\"가\">"},
+  {"name": "밖의 그림과 경로를 꾸민 그림", "html": "<p>가<img src=\"https://t.example/p.gif\"><img src=\"/api/alm/attachments/77/inline/../x\"><img src=\"//t.example/a\"></p>", "sanitized": "<p>가</p>"},
+  {"name": "스크립트와 이벤트와 스타일", "html": "<script>alert(1)</script><style>p{}</style><p onmouseover=\"x\" style=\"y\">가</p><svg onload=\"x\"><circle></svg>", "sanitized": "<p>가</p>"},
+  {"name": "iframe과 form", "html": "<iframe src=\"https://t.example\"></iframe><form action=\"/x\"><input name=\"a\"><button>나</button></form>", "sanitized": "나"}
+]
