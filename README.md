@@ -150,6 +150,7 @@ Jira 이관(`platform.migration.alm.*`·`platform.migration.jira.*`):
 | `MIGRATION_JIRA_THREADS` | `2` | Jira 전용 스레드 |
 | `MIGRATION_JIRA_PAGE_SIZE` | `50` | 이슈 목록 한 묶음(상한 100) |
 | `MIGRATION_JIRA_CONNECT_TIMEOUT` / `MIGRATION_JIRA_READ_TIMEOUT` | `PT10S` / `PT60S` | 원본 요청 제한 시간 |
+| `MIGRATION_JIRA_ALLOW_HTTP` | `false` | http로만 여는 사내 Data Center도 받을지. 켜면 토큰이 사내망에 평문으로 나간다. Cloud는 항상 https |
 
 `MIGRATION_SECRET_KEY`가 없으면 Jira 작업을 만들 수 없다(토큰 평문 저장 없음).
 

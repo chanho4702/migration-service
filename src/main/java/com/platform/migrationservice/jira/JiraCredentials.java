@@ -10,7 +10,7 @@ import java.util.HexFormat;
 import java.util.Locale;
 
 /**
- * 원본 Jira 접속 정보. 주소는 https만(루프백은 http도), 계정 정보 금지, 쿼리·프래그먼트 제거.
+ * 원본 Jira 접속 정보. 주소는 https만(루프백과, 설치 옵션으로 연 사내 Data Center는 http도), 계정 정보 금지, 쿼리·프래그먼트 제거.
  * 사내 Jira를 옮기는 기능이라 사설망 주소를 막지 않는다(전역 관리자만 부른다). 대신 우리가 만든 고정 경로만
  * 부르고 리다이렉트와 응답 속 주소를 따라가지 않는다.
  */
@@ -26,9 +26,8 @@ public record JiraCredentials(JiraKind kind, String baseUrl, String email, Strin
             throw new IllegalArgumentException("Jira 종류(CLOUD 또는 DC)를 고르세요");
         }
         baseUrl = normalize(baseUrl);
-        // 토큰은 다시 쓸 수 있는 값이다 — 사내망이라도 평문으로 내보내지 않는다. 내 컴퓨터(루프백)만 예외다
-        if (baseUrl.startsWith("http://") && !loopback(baseUrl)) {
-            throw new IllegalArgumentException("원본 Jira 주소는 https여야 합니다 — 토큰이 평문으로 나갑니다");
+        if (kind == JiraKind.CLOUD && plainText(baseUrl)) {
+            throw new IllegalArgumentException("Jira Cloud 주소는 https여야 합니다");
         }
         token = required(token, kind == JiraKind.CLOUD ? "API 토큰을 입력하세요" : "개인 액세스 토큰을 입력하세요", 4096);
         if (kind == JiraKind.CLOUD) {
@@ -40,6 +39,18 @@ public record JiraCredentials(JiraKind kind, String baseUrl, String email, Strin
         if (!token.chars().allMatch(c -> c > 0x20 && c < 0x7f)) {
             throw new IllegalArgumentException("토큰에 쓸 수 없는 문자가 있습니다");
         }
+    }
+
+    /**
+     * 토큰은 다시 쓸 수 있는 값이라 기본은 사내망이라도 평문으로 내보내지 않는다. http로만 여는 사내 Jira는 설치 담당자가
+     * {@code MIGRATION_JIRA_ALLOW_HTTP=true}로 명시했을 때만 받는다. 토큰을 새로 받는 모든 입구에서 부른다.
+     */
+    JiraCredentials requireTransport(boolean allowHttp) {
+        if (!allowHttp && plainText(baseUrl)) {
+            throw new IllegalArgumentException("원본 Jira 주소는 https여야 합니다 — http면 토큰이 암호화되지 않고 나갑니다. "
+                    + "http로만 여는 사내 Jira라면 운영자가 MIGRATION_JIRA_ALLOW_HTTP를 켜야 합니다");
+        }
+        return this;
     }
 
     String authorization() {
@@ -70,9 +81,9 @@ public record JiraCredentials(JiraKind kind, String baseUrl, String email, Strin
         }
     }
 
-    private static boolean loopback(String url) {
+    private static boolean plainText(String url) {
         String host = URI.create(url).getHost();
-        return "127.0.0.1".equals(host) || "localhost".equals(host);
+        return url.startsWith("http://") && !"127.0.0.1".equals(host) && !"localhost".equals(host);
     }
 
     private static String normalize(String raw) {

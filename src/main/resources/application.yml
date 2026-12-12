@@ -129,6 +129,8 @@ platform:
       page-size: ${MIGRATION_JIRA_PAGE_SIZE:50}
       connect-timeout: ${MIGRATION_JIRA_CONNECT_TIMEOUT:PT10S}
       read-timeout: ${MIGRATION_JIRA_READ_TIMEOUT:PT60S}
+      # http로만 여는 사내 Jira(Data Center)를 받을지. 켜면 개인 액세스 토큰이 사내망에 평문으로 나간다 — 기본은 거부.
+      allow-http: ${MIGRATION_JIRA_ALLOW_HTTP:false}
     worker:
       enabled: ${MIGRATION_WORKER_ENABLED:true}
       # lease는 하트비트(lease/3)가 연장한다 — 노드가 죽었을 때 회수까지 걸리는 시간이다.

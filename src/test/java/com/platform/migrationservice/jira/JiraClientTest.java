@@ -42,7 +42,7 @@ class JiraClientTest {
         server.start();
         try {
             JiraImportProperties properties = new JiraImportProperties(Duration.ofSeconds(2), Duration.ofSeconds(1), 100, 50, 0,
-                    8, Duration.ofMinutes(2), URI.create("http://localhost"), "", Duration.ofSeconds(1), Duration.ofSeconds(1));
+                    8, Duration.ofMinutes(2), false, URI.create("http://localhost"), "", Duration.ofSeconds(1), Duration.ofSeconds(1));
             JiraClient client = new JiraClient(new ObjectMapper(), properties, Mockito.mock(SourceRateLimiter.class));
             for (JiraKind kind : JiraKind.values()) {
                 JiraCredentials credentials = new JiraCredentials(kind, "http://127.0.0.1:" + server.getAddress().getPort(), "a@b.c", "t");

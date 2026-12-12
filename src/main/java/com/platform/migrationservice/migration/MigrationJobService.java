@@ -666,11 +666,11 @@ public class MigrationJobService {
     }
 
     /**
-     * 전역 관리자(GLOBAL grant) 판정 — 스페이스 삭제 기록(V30)과 같은 방식이다. 연결 확인과 잡
+     * 전역 관리자 판정 — 전역 grant의 유무가 아니라 org의 ADMIN 판정을 본다(전역 열람자도 grant는 있다). 연결 확인과 잡
      * 목록은 대상 스페이스가 아직 없거나 여러 스페이스에 걸치므로 스페이스 ADMIN으로는 판정할 수 없다.
      */
     private void requireGlobalAdmin(long userId) {
-        if (!permissions.accessibleSpaces(userId).all()) {
+        if (!permissions.isGlobalAdmin(userId)) {
             throw new ForbiddenException("마이그레이션 관리는 전역 관리자만 할 수 있습니다");
         }
     }

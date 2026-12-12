@@ -70,6 +70,7 @@ public class JiraImportService {
     private final PermissionClient permissions;
     private final JiraImportStore store;
     private final JiraClient jira;
+    private final JiraImportProperties properties;
     private final AlmImportClient alm;
     private final JiraMemberDirectory directory;
     private final MigrationSecretCipher cipher;
@@ -132,7 +133,8 @@ public class JiraImportService {
         requireIdle(job);
         requireCipher();
         JiraCredentials credentials = new JiraCredentials(job.kind(), job.baseUrl(),
-                blank(request.email()) == null ? job.email() : request.email(), request.token());
+                blank(request.email()) == null ? job.email() : request.email(), request.token())
+                .requireTransport(properties.allowHttp());
         JiraProject project = remote(() -> {
             jira.myself(credentials);
             return project(jira.project(credentials, job.projectKey()));
@@ -677,8 +679,9 @@ public class JiraImportService {
         }
     }
 
-    private static JiraCredentials credentials(JiraSource source) {
-        return new JiraCredentials(source.kind(), source.baseUrl(), source.email(), source.token());
+    private JiraCredentials credentials(JiraSource source) {
+        return new JiraCredentials(source.kind(), source.baseUrl(), source.email(), source.token())
+                .requireTransport(properties.allowHttp());
     }
 
     /** JQL에 그대로 들어가는 값이다 — Jira가 허용하는 모양만 받는다. */

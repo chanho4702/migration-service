@@ -208,6 +208,14 @@ class MigrationControllerTest extends WikiImportTestSupport {
     }
 
     @Test
+    void 전역_열람자는_잡_목록을_볼_수_없다() throws Exception {
+        // 전역 grant가 있다는 것만으로 관리자는 아니다 — 열람자도 전역 grant를 가진다.
+        permissions.grantGlobalWithoutAdmin(OUTSIDER);
+        mvc.perform(get("/api/migration").with(asUser(OUTSIDER, "Outsider")))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
     void http가_아닌_원본_주소는_거부한다() throws Exception {
         // SSRF 1차 방어 — 스킴을 열어두면 서버 로컬 파일을 읽게 만들 수 있다.
         Map<String, Object> body = Map.of(

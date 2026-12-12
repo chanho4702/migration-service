@@ -15,6 +15,7 @@ public record JiraImportProperties(
         @Value("${platform.migration.jira.threads:2}") int threads,
         @Value("${platform.migration.jira.max-attempts:8}") int maxAttempts,
         @Value("${platform.migration.jira.lease:PT2M}") Duration lease,
+        @Value("${platform.migration.jira.allow-http:false}") boolean allowHttp,
         @Value("${platform.migration.alm.base-uri:http://localhost:9120}") URI almBaseUri,
         @Value("${platform.migration.alm.internal-token:}") String almToken,
         @Value("${platform.migration.alm.connect-timeout:PT10S}") Duration almConnectTimeout,

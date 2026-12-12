@@ -36,11 +36,17 @@ class JiraCredentialsTest {
     }
 
     @Test
-    void 평문_주소는_내_컴퓨터만_된다() {
+    void 평문_주소는_내_컴퓨터와_설치에서_연_사내_Jira만_된다() {
         for (JiraKind kind : JiraKind.values()) {
-            assertThatThrownBy(() -> new JiraCredentials(kind, "http://jira.corp.example", "a@b.c", "t"))
+            assertThatThrownBy(() -> new JiraCredentials(kind, "http://jira.corp.example", "a@b.c", "t").requireTransport(false))
                     .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("https");
-            assertThat(new JiraCredentials(kind, "http://127.0.0.1:8080", "a@b.c", "t").baseUrl()).startsWith("http://");
+            assertThat(new JiraCredentials(kind, "http://127.0.0.1:8080", "a@b.c", "t").requireTransport(false).baseUrl())
+                    .startsWith("http://");
         }
+        assertThat(new JiraCredentials(JiraKind.DC, "http://jira.corp.example", null, "t").requireTransport(true).baseUrl())
+                .isEqualTo("http://jira.corp.example");
+        // 클라우드는 옵션을 켜도 https만
+        assertThatThrownBy(() -> new JiraCredentials(JiraKind.CLOUD, "http://acme.atlassian.net", "a@b.c", "t").requireTransport(true))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("https");
     }
 }
